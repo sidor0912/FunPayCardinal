@@ -143,6 +143,7 @@ pl_unpin = "Відкріпити"
 pl_commands = "⌨️ Команди"
 pl_settings = "⚙️ Налаштування"
 pl_buy = "💸 Купити плагін"
+pl_shop = "🛍 Каталог плагінів"
 
 # Конфіги
 cfg_download_main = "⤵️ Завантажити основний конфіг"
@@ -221,7 +222,7 @@ fpc_init = """✅ <b><u>FunPay Cardinal ініціалізовано!</u></b>\n
 ℹ️ <b><i>Версія:</i></b> <code>{}</code>
 👑 <b><i>Акаунт:</i></b>  <code>{}</code> | <code>{}</code>
 💰 <b><i>Баланс:</i></b> <code>{}₽, {}$, {}€</code>
-📊 <b><i>Активні замовлення:</i></b>  <code>{}</code>
+🤝 <b><i>Баланс угод:</i></b> <code>{}₽</code>
 
 💬 <b><i>Telegram чат:</i></b> @funpay_cardinal
 🔄 <b><i>Оновлення:</i></b> @fpc_updates
@@ -356,6 +357,15 @@ refund_complete = "✅ Кошти за замовлення <code>#{}</code> п�
 
 updating_profile = "Оновлюю статистику облікового запису (це може зайняти деякий час)..."
 profile_updating_error = "❌ Не вдалося оновити статистику облікового запису."
+profile_text = """Статистика облікового запису <b><i>{}</i></b>
+
+<b>ID:</b> <code>{}</code>
+<b>Баланс:</b>
+{}
+<i>Оновлено:</i>  <code>{}</code>"""
+profile_balance = "    <b>{}:</b> <code>{}{}</code>"
+profile_available = ", доступно для виведення <code>{}{}</code>"
+profile_deals = "<b>Баланс угод:</b> <code>{}₽</code>"
 
 act_change_golden_key = "Введи golden_key"
 cookie_changed = "✅ golden_key успішно змінено{}.\n"
@@ -621,8 +631,8 @@ crd_profile_get_too_many_attempts_err = "Сталася помилка при о
 crd_profile_updated = "Оновлено інформацію про лоти $YELLOW({})$RESET та категорії $YELLOW({})$RESET профілю."
 crd_tg_profile_updated = "Оновлено інформацію про лоти $YELLOW({})$RESET та категорії $YELLOW({})$RESET профілю (TG ПУ)."
 crd_raise_time_err = 'Не вдалося підняти лоти категорії $CYAN\"{}\"$RESET. FunPay каже: "{}". Наступна спроба через {}.'
-crd_raise_unexpected_err = "Сталася непередбачена помилка при спробі підняти лоти категорії $CYAN\"{}\"$RESET. Пауза на 10 секунд..."
-crd_raise_status_code_err = "Помилка {} при піднятті лотів категорії $CYAN\"{}\"$RESET. Пауза на 1 хв..."
+crd_raise_unexpected_err = "Сталася непередбачена помилка при спробі підняти лоти категорії $CYAN\"{}\"$RESET. Наступна спроба через {}."
+crd_raise_status_code_err = "Помилка {} при піднятті лотів категорії $CYAN\"{}\"$RESET. Наступна спроба через {}."
 crd_lots_raised = "Всі лоти категорії $CYAN\"{}\"$RESET піднято!"
 crd_raise_wait_3600 = "Наступна спроба через {}."
 crd_msg_send_err = "Сталася помилка при відправленні повідомлення в чат $YELLOW{}$RESET."
@@ -636,6 +646,19 @@ crd_session_updated = "Сесія оновлена."
 crd_raise_loop_started = "$CYANЦикл автопідняття лотів запущено (це не означає, що автопідняття лотів увімкнено)."
 crd_raise_loop_not_started = "$CYANЦикл автопідняття не був запущений, оскільки на обліковому записі не виявлено лотів."
 crd_session_loop_started = "$CYANЦикл оновлення сесії запущено."
+crd_auth_paused = "Роботу з акаунтом призупинено: {} Отримання подій та автопідняття лотів зупинено."
+crd_auth_resumed = "$CYANАвторизацію відновлено, роботу з акаунтом поновлено."
+crd_auth_resumed_tg = "✅ <b>Роботу з акаунтом поновлено.</b>"
+crd_reason_unauthorized = "не вдалося авторизуватися (golden_key недійсний?)."
+crd_reason_blocked = "акаунт заблоковано (причина: {}, до: {})."
+crd_reason_blocked_unknown = "акаунт заблоковано."
+crd_ban_forever = "назавжди"
+crd_auth_paused_tg = """⛔ <b>FunPay Cardinal призупинив роботу з акаунтом</b>
+
+Причина: {}
+
+Отримання подій та автопідняття лотів зупинено. Акаунт перевіряється з паузою, що зростає (до 20 хвилин).
+Якщо golden_key змінився, введи новий командою /golden_key — робота поновиться одразу."""
 crd_no_plugins_folder = "Папка з плагінами не виявлена."
 crd_no_plugins = "Плагіни не виявлені."
 crd_plugin_load_err = "Не вдалося завантажити плагін {}."

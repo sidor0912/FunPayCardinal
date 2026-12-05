@@ -222,7 +222,7 @@ def old_send_new_msg_notification_handler(c: Cardinal, e: LastChatMessageChanged
     else:
         user = f"👤 {user}"
     text = f"<i><b>{user}: </b></i><code>{utils.escape(str(e.chat))}</code>"
-    kb = keyboards.reply(e.chat.id, e.chat.name, extend=True)
+    kb = keyboards.reply(e.chat.id, e.chat.name, extend=True, account=c.account)
     Thread(target=c.telegram.send_notification, args=(text, kb, utils.NotificationTypes.new_message),
            daemon=True).start()
 
@@ -271,7 +271,7 @@ def send_new_msg_notification_handler(c: Cardinal, e: NewMessageEvent) -> None:
             return
 
     text = utils.format_messages(c, [i.message for i in events])
-    kb = keyboards.reply(chat_id, chat_name, extend=True)
+    kb = keyboards.reply(chat_id, chat_name, extend=True, account=c.account)
     Thread(target=c.telegram.send_notification, args=(text, kb, utils.NotificationTypes.new_message),
            daemon=True).start()
 
@@ -283,7 +283,7 @@ def send_review_notification(c: Cardinal, order: Order, chat_id: int, reply_text
     Thread(target=c.telegram.send_notification,
            args=(_("ntfc_new_review").format('⭐' * order.review.stars, order.id, utils.escape(order.review.text),
                                              reply_text),
-                 keyboards.new_order(order.id, order.buyer_username, chat_id),
+                 keyboards.new_order(order.id, order.buyer_username, chat_id, account=c.account),
                  utils.NotificationTypes.review),
            daemon=True).start()
 
@@ -336,7 +336,7 @@ def process_review_handler(c: Cardinal, e: NewMessageEvent | LastChatMessageChan
                             indexes.extend([index1, text_[:index1].rfind(char)])
                         text_ = text_[:max(indexes, key=lambda x: (x < ln - 1, x))] + "🐦"
                     text_ = text_.strip()
-                    while text_.count("\n") > 9 and text.count("\n\n") > 1:
+                    while text_.count("\n") > 9 and text_.count("\n\n") > 1:
                         # заменяем с конца все двойные переносы строк на одинарные, но оставляем как можно больше
                         # переносов строк и не менее одного двойного переноса
                         text_ = text_[::-1].replace("\n\n", "\n",
@@ -383,7 +383,7 @@ def send_command_notification_handler(c: Cardinal, e: NewMessageEvent | LastChat
     else:
         text = cardinal_tools.format_msg_text(c.AR_CFG[command]["notificationText"], obj)
 
-    Thread(target=c.telegram.send_notification, args=(text, keyboards.reply(chat_id, chat_name),
+    Thread(target=c.telegram.send_notification, args=(text, keyboards.reply(chat_id, chat_name, account=c.account),
                                                       utils.NotificationTypes.command), daemon=True).start()
 
 
@@ -544,22 +544,14 @@ def send_new_order_notification_handler(c: Cardinal, e: NewOrderEvent, *args):
     text = _("ntfc_new_order", f"{utils.escape(e.order.description)}, {utils.escape(e.order.subcategory_name)}",
              e.order.buyer_username, f"{e.order.price} {e.order.currency}", e.order.id, delivery_info)
 
-    chat = c.account.get_chat_by_name(e.order.buyer_username)
-    if chat:
-        chat_id = chat.id
-    else:
-        chat_id = e.order.chat_id
-    keyboard = keyboards.new_order(e.order.id, e.order.buyer_username, chat_id)
+    # order.chat_id - буквенный ID чата (users-X-Y); new_order сам заменит его коротким токеном
+    keyboard = keyboards.new_order(e.order.id, e.order.buyer_username, e.order.chat_id, account=c.account)
     Thread(target=c.telegram.send_notification, args=(text, keyboard, utils.NotificationTypes.new_order),
            daemon=True).start()
 
 
 def deliver_goods(c: Cardinal, e: NewOrderEvent, *args):
-    chat = c.account.get_chat_by_name(e.order.buyer_username)
-    if chat:
-        chat_id = chat.id
-    else:
-        chat_id = e.order.chat_id
+    chat_id = e.order.chat_id  # буквенный ID чата (users-X-Y)
     cfg_obj = getattr(e, "config_section_obj")
     delivery_text = cardinal_tools.format_order_text(cfg_obj["response"], e.order)
 
@@ -803,11 +795,7 @@ def send_thank_u_message_handler(cardinal: Cardinal, event: OrderStatusChangedEv
         return
 
     text = cardinal_tools.format_order_text(cardinal.MAIN_CFG["OrderConfirm"]["replyText"], event.order)
-    chat = cardinal.account.get_chat_by_name(event.order.buyer_username)
-    if chat:
-        chat_id = chat.id
-    else:
-        chat_id = event.order.chat_id
+    chat_id = event.order.chat_id  # буквенный ID чата (users-X-Y)
     logger.info(f"Пользователь $YELLOW{event.order.buyer_username}$RESET подтвердил выполнение заказа "  # locale
                 f"$YELLOW{event.order.id}.$RESET")  # locale
     logger.info(f"Отправляю ответное сообщение ...")  # locale
@@ -822,16 +810,13 @@ def send_order_confirmed_notification_handler(cardinal: Cardinal, event: OrderSt
     if not event.order.status == types.OrderStatuses.CLOSED:
         return
 
-    chat = cardinal.account.get_chat_by_name(event.order.buyer_username)
-    if chat:
-        chat_id = chat.id
-    else:
-        chat_id = event.order.chat_id
+    # order.chat_id - буквенный ID чата (users-X-Y); токен - числовой ID чата, если чат известен
+    ref = utils.chat_ref(cardinal.account, event.order.chat_id)
     Thread(target=cardinal.telegram.send_notification,  # locale
            args=(
-               f"""🪙 Пользователь <a href="https://funpay.com/chat/?node={chat_id}">{event.order.buyer_username}</a> """
+               f"""🪙 Пользователь <a href="{utils.chat_link(cardinal.account, ref)}">{event.order.buyer_username}</a> """
                f"""подтвердил выполнение заказа <code>{event.order.id}</code>. (<code>{event.order.price} {event.order.currency}</code>)""",
-               keyboards.new_order(event.order.id, event.order.buyer_username, chat_id),
+               keyboards.new_order(event.order.id, event.order.buyer_username, ref),
                utils.NotificationTypes.order_confirmed),
            daemon=True).start()
 
@@ -843,7 +828,8 @@ def send_bot_started_notification_handler(c: Cardinal, *args):
     if c.telegram is None:
         return
     text = _("fpc_init", c.VERSION, c.account.username, c.account.id,
-             c.balance.total_rub, c.balance.total_usd, c.balance.total_eur, c.account.active_sales)
+             c.balance.total_rub, c.balance.total_usd, c.balance.total_eur,
+             c.balance.deals if c.balance.deals is not None else "?")
     for i in c.telegram.init_messages:
         try:
             c.telegram.bot.edit_message_text(text, i[0], i[1])

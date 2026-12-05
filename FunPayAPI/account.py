@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import html
-from typing import TYPE_CHECKING, Literal, Any, Optional, IO
+from collections import OrderedDict
+from typing import TYPE_CHECKING, Literal, Any, Optional, IO, Callable
 
 import FunPayAPI.common.enums
 from FunPayAPI.common.utils import parse_currency, RegularExpressions, strip_invisible_suffix
@@ -19,6 +20,7 @@ import random
 import string
 import json
 import math
+import threading
 import time
 import re
 
@@ -29,6 +31,33 @@ from .common import exceptions, utils, enums
 
 logger = logging.getLogger("FunPayAPI.account")
 PRIVATE_CHAT_ID_RE = re.compile(r"users-\d+-\d+$")
+
+
+class _FunPayRetry(Retry):
+    """
+    Стратегия автоповторов urllib3 для запросов к FunPay:
+
+    * пауза уже перед первым повтором (5 сек., далее удвоение до 5 мин. со случайным разбросом);
+    * POST не повторяется при тайм-ауте чтения (запрос мог быть обработан сервером).
+    """
+    BACKOFF_START = 5
+    BACKOFF_MAX = 300
+
+    def get_backoff_time(self):
+        consecutive_errors = 0
+        for record in reversed(self.history):
+            if record.redirect_location is not None:
+                break
+            consecutive_errors += 1
+        if not consecutive_errors:
+            return 0
+        return utils.backoff_delay(consecutive_errors - 1, self.BACKOFF_START, self.BACKOFF_MAX)
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        if error is not None and method and method.upper() == "POST" and self._is_read_error(error):
+            raise error.with_traceback(_stacktrace)
+        return super().increment(method=method, url=url, response=response, error=error, _pool=_pool,
+                                 _stacktrace=_stacktrace)
 
 
 class Account:
@@ -49,34 +78,52 @@ class Account:
 
     :param locale: текущий язык аккаунта, опционально.
     :type locale: :obj:`Literal["ru", "en", "uk"]` or :obj:`None`
+
+    :param client_name: название и версия программы для заголовка `FunPay-Client` (например, `MyBot/1.4.2`),
+        опционально.
+    :type client_name: :obj:`str` or :obj:`None`
     """
+
+    CATALOG_UPDATE_INTERVAL = 24 * 60 * 60
+    """Как часто (в секундах) обновлять каталог игр и разделов через /api/catalog/get."""
+    PAUSE_429_START = 5
+    """Первая общая пауза (в секундах) после ответа 429."""
+    PAUSE_429_MAX = 300
+    """Максимальная общая пауза (в секундах) после ответа 429."""
+    AFTER_429_SPREAD = 2
+    """В пределах скольких секунд распределяются запросы потоков, ожидавших окончания паузы после 429."""
+    BUYERS_VIEWING_CACHE_SIZE = 500
+    """Сколько последних результатов "Покупатель смотрит" хранить для передачи актуальных тегов."""
+    RUNNER_MAX_OBJECTS = 10
+    """Сколько объектов FunPay обрабатывает за один запрос к runner/ (остальные игнорирует)."""
 
     def __init__(self, golden_key: str | None, user_agent: str | None = None,
                  requests_timeout: int | float = 10, proxy: Optional[dict] = None,
                  locale: Literal["ru", "en", "uk"] | None = None,
-                 max_retries: int = 6, wait_on_429: bool = True):
+                 max_retries: int = 2, wait_on_429: bool = True, client_name: str | None = None):
         self.golden_key: str = golden_key or ""
         """Токен (golden_key) аккаунта. Пустой - неавторизованный (анонимный) аккаунт, см. :attr:`is_anonymous`."""
         self.wait_on_429: bool = wait_on_429
         """Ждать ли и повторять запрос при получении 429? Если False - 429 возвращается вызывающему сразу."""
         self.user_agent: str | None = user_agent
         """User-agent браузера, с которого был произведен вход в аккаунт."""
+        self.client_name: str | None = client_name
+        """Название и версия программы для заголовка FunPay-Client."""
         self.requests_timeout: int | float = requests_timeout
         """Тайм-аут ожидания ответа на запросы."""
         self.proxy = proxy
         """Прокси"""
-        self.html: str | None = None
-        """HTML основной страницы FunPay."""
-        self.app_data: dict | None = None
-        """Appdata."""
         self.id: int | None = None
         """ID аккаунта."""
         self.username: str | None = None
         """Никнейм аккаунта."""
-        self.active_sales: int | None = None
-        """Активные продажи."""
-        self.active_purchases: int | None = None
-        """Активные покупки."""
+        self.banned: bool = False
+        """Заблокирован ли аккаунт (по данным последнего вызова :meth:`FunPayAPI.account.Account.get`)."""
+        self.ban: dict | None = None
+        """Данные блокировки (`expires_at`, `reason`, `comment`) или None."""
+        self.on_auth_error: Callable[[exceptions.UnauthorizedError], Any] | None = None
+        """Вызывается (если задан) перед возбуждением :class:`FunPayAPI.common.exceptions.UnauthorizedError` /
+        :class:`FunPayAPI.common.exceptions.AccountBlockedError` в :meth:`method` и :meth:`get`."""
         self.last_429_err_time: float = 0
         """Время последнего возникновения 429 ошибки"""
         self.last_flood_err_time: float = 0
@@ -103,8 +150,6 @@ class Account:
         """Язык, на который будет переведем аккаунт при следующем GET-запросе."""
         self.currency: FunPayAPI.types.Currency = FunPayAPI.types.Currency.UNKNOWN
         """Валюта аккаунта"""
-        self.total_balance: int | None = None
-        """Примерный общий баланс аккаунта в валюте аккаунта."""
         self.csrf_token: str | None = None
         """CSRF токен."""
         self.phpsessid: str | None = None
@@ -116,10 +161,28 @@ class Account:
         """Администраторы, сообщения которых видели - ID профиля: (ник, бейдж)"""
 
         self.__initiated: bool = False
+        self.__catalog_update_time: float = 0
+        """Время последнего успешного обновления каталога игр и разделов."""
+        self.__catalog_lock = threading.Lock()
+        self.__429_lock = threading.Lock()
+        self.__429_pauses: int = 0
+        """Сколько общих пауз после 429 подряд уже было (0 - ограничений нет)."""
+        self.__429_until: float = 0
+        """Время (time.monotonic()), до которого запросы не отправляются (общая пауза для всех потоков)."""
+        self.__429_round_start: float = 0
+        """Время начала текущей паузы. 429 на запросы, отправленные раньше, относятся к той же волне."""
+        self.__buyers_viewing: OrderedDict[int, types.BuyerViewing] = OrderedDict()
+        """Последние полученные данные "Покупатель смотрит" ({ID покупателя: данные}) - для передачи актуальных тегов."""
+        self.__buyers_viewing_lock = threading.Lock()
 
         self.__saved_chats: dict[int, types.ChatShortcut] = {}
+        self.__saved_chats_by_node_name: dict[str, types.ChatShortcut] = {}
+        """Сохраненные чаты по буквенному ID (users-X-Y)."""
         self.runner: Runner | None = None
         """Объект Runner'а."""
+        self.balance: types.Balance | None = None
+        """Баланс аккаунта из последнего ответа `/api/account/get` (:meth:`get`): общий баланс и баланс сделок,
+        доступный к выводу - None."""
         self._logout_link: str | None = None
         """Ссылка для выхода с аккаунта"""
         self.__categories: list[types.Category] = []
@@ -136,13 +199,12 @@ class Account:
         self.__old_bot_character = "⁤"
         """Старое значение self.__bot_character, для корректной маркировки отправки ботом старых сообщений"""
         self.session = requests.Session()
-        retry_strategy = Retry(
+        retry_strategy = _FunPayRetry(
             total=max_retries,
             connect=max_retries,
             read=max_retries,
             redirect=max_retries,
             status=max_retries,
-            backoff_factor=1,
             status_forcelist=[500, 502, 503, 504],
             allowed_methods={"GET", "POST"}
         )
@@ -153,7 +215,10 @@ class Account:
     def __update_cookies(self, response: requests.Response) -> None:
         cookies = response.cookies.get_dict()
         for k, v in cookies.items():
-            if k in ("PHPSESSID", "fav_games"):
+            if k == "fav_games":
+                continue
+            if k == "PHPSESSID":
+                self.phpsessid = v
                 continue
             self.cookies[k] = v
 
@@ -193,10 +258,15 @@ class Account:
             if redirect_url.startswith(f"https://funpay.com"):
                 self.__locale = "ru"
 
+        if self.user_agent:
+            headers["user-agent"] = self.user_agent
+        if self.client_name:
+            headers["FunPay-Client"] = self.client_name
+
         if self.is_funpay_api_method(api_method):
             cookies = {"golden_key": self.golden_key} if self.golden_key else {}
             cookies.update(self.cookies)
-            if self.phpsessid:
+            if self.phpsessid and not exclude_phpsessid:
                 cookies["PHPSESSID"] = self.phpsessid
             link = self.normalize_url(api_method, locale)
         else:
@@ -206,9 +276,6 @@ class Account:
             cookies.update(self.cookies)
             if self.phpsessid and not exclude_phpsessid:
                 cookies["PHPSESSID"] = self.phpsessid
-
-            if self.user_agent:
-                headers["user-agent"] = self.user_agent
 
             if request_method == "post" and locale:
                 link = self.normalize_url(api_method, locale)
@@ -227,83 +294,159 @@ class Account:
         response = None
         while i < 10 or response.status_code == 429:
             i += 1
+            if self.wait_on_429:
+                self.__wait_429_pause()
+            sent_at = time.monotonic()
             response = self.session.request(url=link, data=payload, allow_redirects=False, **kwargs)
             self.__update_cookies(response)
             if response.status_code == 429:
                 self.last_429_err_time = time.time()
                 if not self.wait_on_429:
                     break
-                wait = min(2 ** i, 30)
-                logger.warning(f"Получен код $YELLOW429 (Too Many Requests)$RESET от FunPay "
-                               f"($YELLOW{link}$RESET). Попытка $YELLOW{i}$RESET, жду $YELLOW{wait}$RESET сек.")
-                time.sleep(wait)
-                continue
-            elif not (300 <= response.status_code < 400) or 'Location' not in response.headers:
+                new_round, wait = self.__register_429(sent_at)
+                if new_round:
+                    logger.warning(f"Получен код $YELLOW429 (Too Many Requests)$RESET от FunPay "
+                                   f"($YELLOW{link}$RESET). Приостанавливаю запросы на $YELLOW{wait:.1f}$RESET сек.")
+                else:
+                    logger.debug(f"Получен код 429 от FunPay ({link}) на запрос, отправленный до начала текущей "
+                                 f"паузы. Жду ее окончания ({wait:.1f} сек.).")
+                continue  # пауза выдерживается в self.__wait_429_pause() перед повтором
+            self.__register_not_429(sent_at)
+            if not (300 <= response.status_code < 400) or 'Location' not in response.headers:
                 break
             link = response.headers['Location']
             if link.endswith("account/login"):
-                raise exceptions.UnauthorizedError(response)
+                self.__raise_auth_error(exceptions.UnauthorizedError(response))
+            if "account/blocked" in link:
+                self.__raise_auth_error(exceptions.AccountBlockedError(response))
             update_locale(link)
         else:
             response = self.session.request(url=link, data=payload, allow_redirects=True, **kwargs)
             self.__update_cookies(response)
+            if "account/blocked" in response.url:
+                self.__raise_auth_error(exceptions.AccountBlockedError(response))
 
         if response.status_code == 403:
-            raise exceptions.UnauthorizedError(response)
+            self.__raise_auth_error(exceptions.UnauthorizedError(response))
         elif response.status_code != 200 and raise_not_200:
             raise exceptions.RequestFailedError(response)
         return response
 
     def get(self, update_phpsessid: bool = False) -> Account:
         """
-        Получает / обновляет данные об аккаунте. Необходимо вызывать каждые 40-60 минут, дабы обновить
-        :py:obj:`.Account.phpsessid`.
+        Получает / обновляет данные об аккаунте через `GET /api/account/get`.
+        При первом вызове (и далее не чаще раза в сутки) также загружает каталог игр и разделов
+        через `GET /api/catalog/get`.
 
-        :param update_phpsessid: обновить :py:obj:`.Account.phpsessid` или использовать старый.
+        :param update_phpsessid: оставлен для совместимости. PHPSESSID обновляется из каждого ответа FunPay.
         :type update_phpsessid: :obj:`bool`, опционально
+
+        :raises: :class:`FunPayAPI.common.exceptions.UnauthorizedError`, если golden_key недействителен.
+        :raises: :class:`FunPayAPI.common.exceptions.AccountBlockedError`, если аккаунт заблокирован.
+        :raises: :class:`FunPayAPI.common.exceptions.RequestFailedError`, если получен неуспешный ответ.
 
         :return: объект аккаунта с обновленными данными.
         :rtype: :class:`FunPayAPI.account.Account`
         """
-        if not self.is_initiated:
-            self.locale = self.__subcategories_parse_locale
-        response = self.method("get", "https://funpay.com/", {}, {},
-                               update_phpsessid, raise_not_200=True)
-        if not self.is_initiated:
-            self.locale = self.__default_locale
-        html_response = response.content.decode()
-        parser = BeautifulSoup(html_response, "lxml")
-        username = parser.find("div", {"class": "user-link-name"})
-        if not username:
-            raise exceptions.UnauthorizedError(response)
-        self.username = username.text
-        self.app_data = json.loads(parser.find("body").get("data-app-data"))
-        self.__locale = self.app_data.get("locale")
-        self.id = self.app_data["userId"]
-        self.csrf_token = self.app_data["csrf-token"]
-        self._logout_link = parser.find("a", class_="menu-item-logout").get("href")
-        active_sales = parser.find("span", {"class": "badge badge-trade"})
-        self.active_sales = int(active_sales.text) if active_sales else 0
-        balance = parser.find("span", class_="badge badge-balance")
-        if balance:
-            balance, currency = balance.text.rsplit(" ", maxsplit=1)
-            self.total_balance = int(balance.replace(" ", ""))
-            self.currency = parse_currency(currency)
-        else:
-            self.total_balance = 0
-        active_purchases = parser.find("span", {"class": "badge badge-orders"})
-        self.active_purchases = int(active_purchases.text) if active_purchases else 0
+        response = self.method("get", "api/account/get", {"accept": "application/json"}, {}, raise_not_200=True)
+        data = self.__get_api_data(response)
 
-        cookies = response.cookies.get_dict()
-        if update_phpsessid or not self.phpsessid:
-            self.phpsessid = cookies.get("PHPSESSID", self.phpsessid)
+        self.id = data["user_id"]
+        self.username = data["username"]
+        if data.get("locale") in ("ru", "en", "uk"):
+            self.__locale = data["locale"]
+        self.currency = parse_currency(data["currency"]) if data.get("currency") else types.Currency.UNKNOWN
+        session = data.get("session") or {}
+        self.csrf_token = session.get("csrf_token") or self.csrf_token
+        self._logout_link = session.get("logout_url") or self._logout_link
+        self.banned = bool(data.get("banned"))
+        self.ban = data.get("ban")
+        self.balance = self.__parse_api_balance(data)
+        if self.banned:
+            self.__raise_auth_error(exceptions.AccountBlockedError(response, self.ban))
+
         if not self.is_initiated:
-            self.__setup_categories(html_response)
+            self.__update_catalog()
+            self.locale = self.__default_locale
+        else:
+            try:
+                self.__update_catalog()
+            except Exception:
+                logger.warning("Не удалось обновить каталог игр и разделов. Повторю при следующем обновлении данных "
+                               "аккаунта.")  # locale
+                logger.debug("TRACEBACK", exc_info=True)
 
         self.last_update = int(time.time())
-        self.html = html_response
         self.__initiated = True
         return self
+
+    def __wait_429_pause(self) -> None:
+        """
+        Ждет окончания общей паузы после 429 (если она есть). Пауза может быть продлена, пока поток ждет,
+        поэтому проверка повторяется. Случайная добавка разносит запросы ожидавших потоков во времени.
+        """
+        while (delay := self.__429_until - time.monotonic()) > 0:
+            time.sleep(delay + random.uniform(0, self.AFTER_429_SPREAD))
+
+    def __register_429(self, sent_at: float) -> tuple[bool, float]:
+        """
+        Учитывает ответ 429 на запрос, отправленный в момент sent_at.
+
+        Если запрос отправлен после начала текущей паузы (т.е. повтор после ожидания снова получил 429),
+        начинается новая, вдвое более длинная пауза (:attr:`PAUSE_429_START` -> ... -> :attr:`PAUSE_429_MAX`).
+        Если запрос был отправлен раньше (одновременные запросы из разных потоков), это та же волна:
+        пауза не увеличивается.
+
+        :return: (началась ли новая пауза, сколько секунд осталось до ее окончания).
+        """
+        with self.__429_lock:
+            now = time.monotonic()
+            new_round = sent_at >= self.__429_round_start
+            if new_round:
+                self.__429_until = now + utils.backoff_delay(self.__429_pauses, self.PAUSE_429_START,
+                                                             self.PAUSE_429_MAX)
+                self.__429_pauses += 1
+                self.__429_round_start = now
+            return new_round, max(self.__429_until - now, 0)
+
+    def __register_not_429(self, sent_at: float) -> None:
+        """
+        Снимает паузу после ответа без 429 на запрос, отправленный после начала текущей паузы
+        (ограничение снято - остальным потокам ждать больше не нужно).
+        """
+        if not self.__429_pauses:
+            return
+        with self.__429_lock:
+            if sent_at >= self.__429_round_start:
+                self.__429_pauses = 0
+                self.__429_until = 0
+
+    def __raise_auth_error(self, error: exceptions.UnauthorizedError):
+        """
+        Вызывает :attr:`on_auth_error` (если задан) и возбуждает переданное исключение.
+        """
+        if self.on_auth_error:
+            try:
+                self.on_auth_error(error)
+            except:
+                logger.debug("TRACEBACK", exc_info=True)
+        raise error
+
+    @staticmethod
+    def __get_api_data(response: requests.Response) -> Any:
+        """
+        Проверяет ответ метода /api/* и возвращает поле data.
+
+        :raises: :class:`FunPayAPI.common.exceptions.RequestFailedError`, если ответ неуспешный.
+        """
+        try:
+            json_response = response.json()
+        except ValueError:
+            raise exceptions.RequestFailedError(response)
+        if not isinstance(json_response, dict) or json_response.get("status") != "SUCCESS" or \
+                "data" not in json_response:
+            raise exceptions.RequestFailedError(response)
+        return json_response["data"]
 
     def runner_request(self, payload: dict) -> requests.Response:
         """
@@ -338,28 +481,25 @@ class Account:
             if include_runner_context and self.runner:
                 tags = self.runner.chat_node_tags
                 msg_ids = self.runner.last_messages_ids
-                users_ids = self.runner.users_ids
             else:
-                tags, msg_ids, users_ids = {}, {}, {}
+                tags, msg_ids = {}, {}
 
             for chat_id in chats_data:
-                literal_chat_id = None
-                if chat_id in users_ids:
-                    user_id = users_ids[chat_id]
-                    id1, id2 = sorted([self.id, user_id])
-                    literal_chat_id = f"users-{id1}-{id2}"
-                objects.append({"type": "chat_node", "id": literal_chat_id or chat_id, "tag": tags.get(chat_id) or "00000000",
-                                "data": {"node": literal_chat_id or chat_id,
-                                         "last_message": msg_ids.get(chat_id) or -1, "content": ""}})
+                # FunPay обновляет теги только по имени чата (users-X-Y) - берем его из списка чатов, если чат там есть
+                node = self.get_chat_node_name(chat_id)
+                # тег и ID последнего сообщения - только сохраненные: без них "" и 0 (заглушки FunPay запрещает)
+                # состояние Runner'а хранится по буквенному ID чата
+                objects.append({"type": "chat_node", "id": node, "tag": tags.get(node) or "",
+                                "data": {"node": node, "last_message": msg_ids.get(node) or 0, "content": ""}})
 
-        if last_msg_event_tag:
+        if last_msg_event_tag is not None:
             objects.append({
             "type": "chat_bookmarks",
             "id": self.id,
             "tag": last_msg_event_tag,
             "data": False
         })
-        if last_order_event_tag:
+        if last_order_event_tag is not None:
             objects.append({
                 "type": "orders_counters",
                 "id": self.id,
@@ -367,7 +507,9 @@ class Account:
                 "data": False
             })
         if buyer_viewing_ids:
-            objects.extend([{"type":"c-p-u", "id": str(i), "tag":"00000000", "data": False}
+            # передаем тег из прошлого ответа, если он есть
+            objects.extend([{"type": "c-p-u", "id": str(i), "data": False,
+                             "tag": getattr(self.__buyers_viewing.get(int(i)), "tag", None) or ""}
                             for i in buyer_viewing_ids])
         return {
             "objects": objects,
@@ -398,12 +540,18 @@ class Account:
         :param request: дополнительный объект запроса (отправка сообщений).
         :type request: dict | None
 
+        :raises: :class:`ValueError`, если объектов в запросе больше :attr:`RUNNER_MAX_OBJECTS`.
+
         :return: результат выполнения запроса через `runner.get_result`.
         :rtype: requests.Response
         """
 
         payload_data = self.get_payload_data(chats_data, last_order_event_tag, last_msg_event_tag,
                                              buyer_viewing_ids, request, include_runner_context = include_runner_context)
+        if len(payload_data["objects"]) > self.RUNNER_MAX_OBJECTS:
+            # лишние объекты FunPay молча проигнорировал бы - вместо пустых данных сразу сообщаем об ошибке
+            raise ValueError(f"Слишком много объектов в запросе к runner/: {len(payload_data['objects'])} "
+                             f"(максимум {self.RUNNER_MAX_OBJECTS}).")
         if self.runner:
             return self.runner.get_result(payload_data)
         else:
@@ -437,7 +585,7 @@ class Account:
 
         username = parser.find("div", {"class": "user-link-name"})
         if not username:
-            raise exceptions.UnauthorizedError(response)
+            self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
         self.__update_csrf_token(parser)
         offers = parser.find_all("a", {"class": "tc-item"})
@@ -525,7 +673,7 @@ class Account:
 
         username = parser.find("div", {"class": "user-link-name"})
         if not username:
-            raise exceptions.UnauthorizedError(response)
+            self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
         self.__update_csrf_token(parser)
         offers = parser.find_all("a", class_="tc-item")
@@ -589,7 +737,7 @@ class Account:
         if not anonymous:
             username = parser.find("div", {"class": "user-link-name"})
             if not username:
-                raise exceptions.UnauthorizedError(response)
+                self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
             self.__update_csrf_token(parser)
 
@@ -645,9 +793,35 @@ class Account:
                 prices.append(math.prod(float(i) for i in factors.split(",")))
         return (min(prices) if prices else None), currency
 
+    @staticmethod
+    def __parse_api_balance(data: dict) -> types.Balance:
+        """
+        Формирует баланс из поля data ответа `/api/account/get`.
+        Доступного к выводу баланса в ответе нет - available_* равны None. Валюты, которой нет в ответе, - None.
+        """
+        def amount(balances: dict | None, code: str) -> float | None:
+            value = ((balances or {}).get(code) or {}).get("amount")
+            return float(value) if value is not None else None
+
+        total = data.get("balances")
+        deals = (data.get("deal") or {}).get("balances")  # баланс сделок - только в рублях
+        return types.Balance(amount(total, "RUB"), None, amount(total, "USD"), None, amount(total, "EUR"), None,
+                             amount(deals, "RUB"))
+
+    def get_api_balance(self) -> types.Balance:
+        """
+        Получает баланс пользователя через `/api/account/get`: общий баланс и баланс сделок
+        (доступный к выводу баланс - None). Заодно обновляет данные аккаунта (см. :meth:`get`).
+
+        :return: информацию о балансе пользователя.
+        :rtype: :class:`FunPayAPI.types.Balance`
+        """
+        return self.get().balance
+
     def get_balance(self, lot_id: int) -> types.Balance:
         """
-        Получает информацию о балансе пользователя.
+        Получает информацию о балансе пользователя со страницы лота: общий и доступный к выводу баланс
+        (баланс сделок - None).
 
         :param lot_id: ID лота, на котором проверять баланс.
         :type lot_id: :obj:`int`, опционально
@@ -663,7 +837,7 @@ class Account:
 
         username = parser.find("div", {"class": "user-link-name"})
         if not username:
-            raise exceptions.UnauthorizedError(response)
+            self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
         self.__update_csrf_token(parser)
 
@@ -728,10 +902,12 @@ class Account:
 
         return self.__parse_messages(json_response["chat"]["messages"], chat_id,
                                      interlocutor_id,
-                                     interlocutor_username, from_id, is_private)
+                                     interlocutor_username, from_id, is_private,
+                                     node_name=json_response["chat"]["node"].get("name"))
 
     def parse_chats_histories(self, chats_data: dict[int | str, str | None] | list [int | str],
-                              objects: list[dict]) -> dict[int | str, list[types.Message]]:
+                              objects: list[dict],
+                              tags: dict[int | str, str | None] | None = None) -> dict[int | str, list[types.Message]]:
         """
         Разбирает объекты истории чатов и формирует словарь сообщений по каждому чату.
 
@@ -747,6 +923,10 @@ class Account:
         :param objects: список объектов из ответа сервера `runner` для анализа.
         :type objects: list[dict]
 
+        :param tags: если передан, сюда записываются теги вернувшихся чатов ({ID чата: тег}); None - чат
+            недоступен в текущей сессии (data: false).
+        :type tags: dict[int | str, str | None] | None
+
         :return: словарь с историями сообщений по каждому чату в формате {ID чата: список сообщений `types.Message`}.
         :rtype: dict[int | str, list[types.Message]]
         """
@@ -759,10 +939,13 @@ class Account:
                     if isinstance(id_, str) and id_.isdigit() or isinstance(id_, int):
                         result_ids = (int(id_), str(id_))
                     else:
-                        result_ids = (id_, )
+                        # чат запрошен по имени (users-X-Y), а в chats_data он может быть под числовым ID
+                        result_ids = (id_, *self.__chat_ids_by_name(id_))
                     for result_id in result_ids:
                         if result_id in chats_data:
                             result[result_id] = []
+                            if tags is not None:
+                                tags[result_id] = None
                     continue
 
                 name = i["data"]["node"]["name"]
@@ -770,6 +953,8 @@ class Account:
                 tag = i["tag"]
                 result_ids = {name, str(id_), id_} & set(chats_data.keys() if isinstance(chats_data, dict) else chats_data)
                 for result_id in result_ids:
+                    if tags is not None:
+                        tags[result_id] = tag
                     if i["data"]["node"]["silent"]:
                         interlocutor_id = None
                         interlocutor_name = None
@@ -781,11 +966,46 @@ class Account:
                         if not interlocutor_name and (chat_shortcut:=self.get_chat_by_id(id_)):
                             interlocutor_name = chat_shortcut.name
                     messages = self.__parse_messages(i["data"]["messages"], id_, interlocutor_id,
-                                                     interlocutor_name, is_private=not i["data"]["node"]["silent"], tag=tag)
+                                                     interlocutor_name, is_private=not i["data"]["node"]["silent"], tag=tag,
+                                                     node_name=name)
                     result[result_id] = messages
         return result
 
-    def get_chats_histories(self, chats_data: dict[int | str, str | None], include_runner_context: bool = False) -> dict[int | str, list[types.Message]]:
+    def __chat_ids_by_name(self, name: str) -> list[int]:
+        """Числовые ID сохраненных чатов с именем name (users-X-Y)."""
+        if not isinstance(name, str):
+            return []
+        return [chat_id for chat_id, chat in self.__saved_chats.items() if chat.node_name == name]
+
+    def get_chat_node_name(self, chat_id: int | str) -> int | str:
+        """
+        Возвращает буквенный ID чата (users-X-Y) по его числовому ID, если чат есть в сохраненном списке чатов.
+        Иначе возвращает переданный ID без изменений.
+
+        :param chat_id: числовой или буквенный ID чата.
+        :type chat_id: :obj:`int` or :obj:`str`
+
+        :rtype: :obj:`int` or :obj:`str`
+        """
+        if isinstance(chat_id, str) and not chat_id.isdigit():
+            return chat_id
+        chat = self.__saved_chats.get(int(chat_id))
+        return (chat.node_name if chat else None) or chat_id
+
+    def get_chat_by_node_name(self, node_name: str) -> types.ChatShortcut | None:
+        """
+        Возвращает сохраненный чат по его буквенному ID (data-name, например users-123-456).
+
+        :param node_name: буквенный ID чата.
+        :type node_name: :obj:`str`
+
+        :return: объект чата или None, если такой чат не сохранен.
+        :rtype: :class:`FunPayAPI.types.ChatShortcut` or :obj:`None`
+        """
+        return self.__saved_chats_by_node_name.get(node_name)
+
+    def get_chats_histories(self, chats_data: dict[int | str, str | None], include_runner_context: bool = False,
+                            tags: dict[int | str, str | None] | None = None) -> dict[int | str, list[types.Message]]:
         """
         Получает историю сообщений сразу нескольких чатов
         (до 50 сообщений на личный чат, до 25 сообщений на публичный чат).
@@ -794,12 +1014,15 @@ class Account:
             Например: {48392847: "SLLMK", 58392098: "Amongus", 38948728: None}
         :type chats_data: :obj:`dict` {:obj:`int` or :obj:`str`: :obj:`str` or :obj:`None`}
 
+        :param tags: если передан, сюда записываются теги вернувшихся чатов (см. :meth:`parse_chats_histories`).
+        :type tags: dict[int | str, str | None] | None
+
         :return: словарь с историями чатов в формате {ID чата: [список сообщений]}
         :rtype: :obj:`dict` {:obj:`int`: :obj:`list` of :class:`FunPayAPI.types.Message`}
         """
         response = self.abuse_runner(chats_data=chats_data, include_runner_context=include_runner_context)
         objects = response.json()["objects"]
-        return self.parse_chats_histories(chats_data, objects)
+        return self.parse_chats_histories(chats_data, objects, tags)
 
 
     def upload_image(self, image: str | IO[bytes], type_: Literal["chat", "offer"] = "chat") -> int:
@@ -894,9 +1117,10 @@ class Account:
         if not self.is_initiated:
             raise exceptions.AccountNotInitiatedError()
 
+        # какие сообщения вернуть, определяет объект chat_node (с сохраненным тегом и last_message)
         request = {
             "action": "chat_message",
-            "data": {"node": chat_id, "last_message": -1, "content": text}
+            "data": {"node": chat_id, "last_message": 0, "content": text}
         }
 
         if image_id is not None:
@@ -907,7 +1131,9 @@ class Account:
 
         chats_data = None if leave_as_unread else {chat_id: chat_name}
 
-        response = self.abuse_runner(chats_data=chats_data, request=request)
+        # чат передаем с сохраненным тегом - так FunPay вернет отправленное сообщение в том же ответе,
+        # не выгружая всю историю
+        response = self.abuse_runner(chats_data=chats_data, request=request, include_runner_context=True)
         json_response = response.json()
         if not (resp := json_response.get("response")):
             raise exceptions.MessageNotDeliveredError(response, None, chat_id)
@@ -922,7 +1148,9 @@ class Account:
                                 "You cannot message multiple users too frequently."):
                 self.last_multiuser_flood_err_time = time.time()
             raise exceptions.MessageNotDeliveredError(response, error_text, chat_id)
-        obj = next(iter([i for i in json_response["objects"] if (i["type"] == "chat_node" and (chat_id in (i["data"]["node"]["id"],
+        obj = next(iter([i for i in json_response["objects"] if (i["type"] == "chat_node" and i.get("data")
+                                                                  and i["data"].get("messages")
+                                                                  and (chat_id in (i["data"]["node"]["id"],
                                                                    str(i["data"]["node"]["id"]),
                                                                    i["data"]["node"]["name"])))]), None)
         is_private_chat = True
@@ -939,7 +1167,7 @@ class Account:
             """
             message_obj = types.Message(0, message_text, chat_id, chat_name, interlocutor_id, self.username, self.id,
                                         fake_html, None,
-                                        None)
+                                        None, node_name=chat_id if isinstance(chat_id, str) and not chat_id.isdigit() else None)
         else:
             tag = obj["tag"]
             mes = obj["data"]["messages"][-1]
@@ -964,12 +1192,17 @@ class Account:
                 raise e
             message_obj = types.Message(int(mes["id"]), message_text, chat_id, chat_name, interlocutor_id,
                                         self.username, self.id,
-                                        mes["html"], image_link, image_name, tag=tag)
-        if self.runner and is_private_chat and isinstance(chat_id, int):
+                                        mes["html"], image_link, image_name, tag=tag,
+                                        node_name=obj["data"]["node"].get("name") or None)
+        # состояние Runner'а хранится по буквенному ID чата (users-X-Y): берем его из ответа, иначе - переданный ID
+        runner_chat_id = obj["data"]["node"]["name"] if obj is not None else chat_id
+        if isinstance(runner_chat_id, str) and runner_chat_id.isdigit():
+            runner_chat_id = int(runner_chat_id)
+        if self.runner and is_private_chat and self.chat_id_private(runner_chat_id):
             if add_to_ignore_list and message_obj.id:
-                self.runner.mark_as_by_bot(chat_id, message_obj.id)
+                self.runner.mark_as_by_bot(runner_chat_id, message_obj.id)
             if update_last_saved_message:
-                self.runner.update_last_message(chat_id, message_obj.id, message_obj.text)
+                self.runner.update_last_message(runner_chat_id, message_obj.id, message_obj.text)
         return message_obj
 
     def send_image(self, chat_id: int, image: int | str | IO[bytes], chat_name: Optional[str] = None,
@@ -1282,7 +1515,7 @@ class Account:
 
         username = parser.find("div", {"class": "user-link-name"})
         if not username:
-            raise exceptions.UnauthorizedError(response)
+            self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
         self.__update_csrf_token(parser)
 
@@ -1425,10 +1658,8 @@ class Account:
 
         r = self.method("post", "https://funpay.com/api/orders/get", headers=headers,
                     payload=json.dumps(payload), raise_not_200=True)
-        d = r.json()
-        if d.get("status") != "SUCCESS" or "data" not in d:
-            raise exceptions.RequestFailedError(response=r)
-        return {order_id: self.__parse_order(order_data, locale) for order_id, order_data in d.get("data").items()}
+        data = self.__get_api_data(r)
+        return {order_id: self.__parse_order(order_data, locale) for order_id, order_data in data.items()}
 
 
     def get_order(self, order_id: str, include_details: bool = True,
@@ -1543,12 +1774,12 @@ class Account:
         if not start_from:
             username = parser.find("div", {"class": "user-link-name"})
             if not username:
-                raise exceptions.UnauthorizedError(response)
+                self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
             header = parser.select_one("h1.page-header.page-header-no-hr")
             header_text = next(header.stripped_strings, "").lower() if header else ""
             if header_text not in ("мої продажі", "мои продажи", "my sales"):
-                raise exceptions.UnauthorizedError(response)
+                self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
         next_order_id = parser.find("input", {"type": "hidden", "name": "continue"})
         next_order_id = next_order_id.get("value") if next_order_id else None
@@ -1651,7 +1882,13 @@ class Account:
         :type chats: :obj:`list` of :class:`FunPayAPI.types.ChatShortcut`
         """
         for i in chats:
+            # data-name есть не в каждом виджете - не теряем уже известное имя чата
+            if not i.node_name and (old := self.__saved_chats.get(i.id)) and old.node_name:
+                i.node_name = old.node_name
+                i.interlocutor_id = i.interlocutor_id or old.interlocutor_id
             self.__saved_chats[i.id] = i
+            if i.node_name:
+                self.__saved_chats_by_node_name[i.node_name] = i
 
     def request_chats(self) -> list[types.ChatShortcut]:
         """
@@ -1661,7 +1898,7 @@ class Account:
         :rtype: :obj:`list` of :class:`FunPayAPI.types.ChatShortcut`
         """
 
-        response = self.abuse_runner(last_msg_event_tag=utils.random_tag())
+        response = self.abuse_runner(last_msg_event_tag="")
         json_response = response.json()
 
         msgs = ""
@@ -1698,7 +1935,10 @@ class Account:
 
             last_msg_text = strip_invisible_suffix(last_msg_text)
 
-            chat_obj = types.ChatShortcut(chat_id, chat_with, last_msg_text, node_msg_id, user_msg_id, unread, str(msg))
+            node_name = msg.get("data-name")
+            chat_obj = types.ChatShortcut(chat_id, chat_with, last_msg_text, node_msg_id, user_msg_id, unread, str(msg),
+                                          node_name=node_name,
+                                          interlocutor_id=utils.interlocutor_id_from_node_name(node_name, self.id))
             if not is_image:
                 chat_obj.last_by_bot = by_bot
                 chat_obj.last_by_vertex = by_vertex
@@ -1964,20 +2204,44 @@ class Account:
                 return price1 / price2, now_currency
 
     def get_buyer_viewing(self, buyer_id: int) -> types.BuyerViewing:
-        json_result = self.abuse_runner(buyer_viewing_ids=[buyer_id,]).json()
-        for obj in json_result["objects"]:
-            if obj["type"] != "c-p-u" or obj["id"] != int(buyer_id):
-                continue
-            return self.__parse_buyer_viewing(obj)
-        return types.BuyerViewing(buyer_id, None, None, None, None)
+        return (self.get_buyers_viewing(buyer_id).get(buyer_id)
+                or types.BuyerViewing(buyer_id, None, None, None, None))
 
     def get_buyers_viewing(self, *ids) -> dict[int, types.BuyerViewing]:
         json_result = self.abuse_runner(buyer_viewing_ids=list(ids)).json()
+        # ID в ответе сравниваем как строки
+        objects = {str(obj["id"]): obj for obj in json_result["objects"] if obj.get("type") == "c-p-u"}
         result = {}
-        for obj in json_result["objects"]:
-            if obj["type"] != "c-p-u" or obj["id"] not in ids:
+        for i in ids:
+            if (obj := objects.get(str(i))) is not None:
+                result[i] = self.__process_buyer_viewing(obj)
                 continue
-            result[obj["id"]] = self.__parse_buyer_viewing(obj)
+            # объекта нет в ответе - тег совпал, FunPay не прислал данные: используем сохраненные
+            # (если их нет - ID в результат не попадает, как и раньше)
+            with self.__buyers_viewing_lock:
+                cached = self.__buyers_viewing.get(int(i))
+            if cached is not None:
+                result[i] = cached
+        return result
+
+    def __process_buyer_viewing(self, obj: dict) -> types.BuyerViewing:
+        """
+        Разбирает объект c-p-u из ответа runner'а и запоминает результат, чтобы в следующем запросе передать
+        актуальный тег. Если данные не изменились с прошлого запроса (FunPay не прислал data при совпадающем теге),
+        возвращает сохраненный результат.
+        """
+        buyer_id = int(obj["id"])
+        with self.__buyers_viewing_lock:
+            cached = self.__buyers_viewing.get(buyer_id)
+            if not obj.get("data") and cached is not None and cached.tag and obj.get("tag") == cached.tag:
+                self.__buyers_viewing.move_to_end(buyer_id)
+                return cached
+        result = self.__parse_buyer_viewing(obj)
+        with self.__buyers_viewing_lock:
+            self.__buyers_viewing[buyer_id] = result
+            self.__buyers_viewing.move_to_end(buyer_id)
+            while len(self.__buyers_viewing) > self.BUYERS_VIEWING_CACHE_SIZE:
+                self.__buyers_viewing.popitem(last=False)
         return result
 
     def get_wallets(self) -> list[types.Wallet]:
@@ -2123,59 +2387,66 @@ class Account:
         """
         return self.__initiated
 
-    def __setup_categories(self, html: str):
+    def __update_catalog(self):
         """
-        Парсит категории и подкатегории с основной страницы и добавляет их в свойства класса.
-
-        :param html: HTML страница.
+        Загружает каталог игр и разделов, если он еще не загружен или устарел (см. :attr:`CATALOG_UPDATE_INTERVAL`).
+        Потокобезопасно: при одновременных вызовах каталог загружается один раз.
         """
-        parser = BeautifulSoup(html, "lxml")
-        games_table = parser.find_all("div", {"class": "promo-game-list"})
-        if not games_table:
-            return
+        with self.__catalog_lock:
+            if time.time() - self.__catalog_update_time > self.CATALOG_UPDATE_INTERVAL:
+                self.__setup_categories()
 
-        games_table = games_table[1] if len(games_table) > 1 else games_table[0]
-        games_divs = games_table.find_all("div", {"class": "promo-game-item"})
-        if not games_divs:
-            return
+    def __setup_categories(self):
+        """
+        Загружает каталог игр и разделов через `GET /api/catalog/get` и добавляет их в свойства класса.
+        Новые игры и разделы добавляются, у существующих обновляются название и позиция,
+        исчезнувшие из каталога остаются (чтобы не ломать ссылки на уже созданные объекты).
+        """
+        locale = self.__subcategories_parse_locale or self.__locale or "ru"
+        response = self.method("get", "api/catalog/get", {"accept": "application/json", "Accept-Language": locale},
+                               {}, raise_not_200=True)
+        data = self.__get_api_data(response)
+        section_types = {"lot": types.SubCategoryTypes.COMMON, "chip": types.SubCategoryTypes.CURRENCY}
+
         game_position = 0
         subcategory_position = 0
-        for i in games_divs:
-            gid = int(i.find("div", {"class": "game-title"}).get("data-id"))
-            gname = i.find("a").text
-            regional_games = {
-                gid: types.Category(gid, gname, position=game_position)
-            }
+        for game in data["games"]:
+            gid = game["game_id"]
+            gname = game["name"]
+            category = self.__sorted_categories.get(gid)
+            if category is None:
+                category = types.Category(gid, gname, position=game_position)
+                self.__categories.append(category)
+                self.__sorted_categories[gid] = category
+            else:
+                category.name = gname
+                category.position = game_position
             game_position += 1
-            if regional_divs := i.find("div", {"role": "group"}):
-                for btn in regional_divs.find_all("button"):
-                    regional_game_id = int(btn["data-id"])
-                    regional_games[regional_game_id] = types.Category(regional_game_id, f"{gname} ({btn.text})",
-                                                                      position=game_position)
-                    game_position += 1
 
-            subcategories_divs = i.find_all("ul", {"class": "list-inline"})
-            for j in subcategories_divs:
-                j_game_id = int(j["data-id"])
-                subcategories = j.find_all("li")
-                for k in subcategories:
-                    a = k.find("a")
-                    name, link = a.text, a["href"]
-                    stype = types.SubCategoryTypes.CURRENCY if "chips" in link else types.SubCategoryTypes.COMMON
-                    sid = int(link.split("/")[-2])
-                    sobj = types.SubCategory(sid, name, stype, regional_games[j_game_id], subcategory_position)
-                    subcategory_position += 1
-                    regional_games[j_game_id].add_subcategory(sobj)
-                    self.__subcategories.append(sobj)
-                    self.__sorted_subcategories[stype][sid] = sobj
+            for section in game.get("sections", []):
+                stype = section_types.get(section.get("type_id"))
+                if stype is None:  # неизвестный тип раздела
+                    continue
+                sid = section["local_id"]
+                sname = section["name"]
+                subcategory = self.__sorted_subcategories[stype].get(sid)
+                if subcategory is None:
+                    subcategory = types.SubCategory(sid, sname, stype, category, subcategory_position)
+                    category.add_subcategory(subcategory)
+                    self.__subcategories.append(subcategory)
+                    self.__sorted_subcategories[stype][sid] = subcategory
+                else:
+                    subcategory.name = sname
+                    subcategory.position = subcategory_position
+                    subcategory.fullname = f"{sname} {subcategory.category.name}"
+                subcategory_position += 1
 
-            for gid in regional_games:
-                self.__categories.append(regional_games[gid])
-                self.__sorted_categories[gid] = regional_games[gid]
+        self.__catalog_update_time = time.time()
 
     def __parse_messages(self, json_messages: dict, chat_id: int | str,
                          interlocutor_id: Optional[int] = None, interlocutor_username: Optional[str] = None,
-                         from_id: int = 0, is_private: bool | None = None, tag: str | None = None) -> list[types.Message]:
+                         from_id: int = 0, is_private: bool | None = None, tag: str | None = None,
+                         node_name: str | None = None) -> list[types.Message]:
         messages = []
         ids = {self.id: self.username, 0: "FunPay"}
         badges = {}
@@ -2250,6 +2521,7 @@ class Account:
             i.author = ids.get(i.author_id) or self.__admins.get(i.author_id, (None, None))[0]
             i.chat_name = interlocutor_username
             i.interlocutor_id = interlocutor_id
+            i.node_name = node_name
             i.badge = badges.get(i.author_id) or self.__admins.get(i.author_id, (None, None))[1]
             parser = BeautifulSoup(i.html, "lxml")
             if i.badge:

@@ -355,8 +355,9 @@ class TGBot:
             self.bot.send_message(m.chat.id, _("cookie_incorrect_format"))
             return
         self.bot.delete_message(m.chat.id, m.id)
-        new_account = Account(golden_key, self.cardinal.account.user_agent, proxy=self.cardinal.proxy,
-                              locale=self.cardinal.account.locale)
+        # прокси - тот же, через который сейчас работает аккаунт (мог смениться в ПУ после запуска)
+        new_account = Account(golden_key, self.cardinal.account.user_agent, proxy=self.cardinal.account.proxy,
+                              locale=self.cardinal.account.locale, client_name=self.cardinal.account.client_name)
         try:
             new_account.get()
         except:
@@ -376,6 +377,7 @@ class TGBot:
                 logger.debug("TRACEBACK", exc_info=True)
                 self.bot.send_message(m.chat.id, _("cookie_error"))
                 return
+            self.cardinal.on_golden_key_changed()
             accs = f" (<a href='https://funpay.com/users/{new_account.id}/'>{new_account.username}</a>)"
         else:
             accs = f" (<a href='https://funpay.com/users/{self.cardinal.account.id}/'>" \
@@ -391,7 +393,17 @@ class TGBot:
         new_msg = self.bot.send_message(c.message.chat.id, _("updating_profile"))
         try:
             self.cardinal.account.get()
-            self.cardinal.balance = self.cardinal.get_balance()
+            balance = self.cardinal.account.balance  # общий баланс и баланс сделок (api)
+            try:
+                # доступный к выводу баланс есть только на странице лота - дописываем его в баланс из api
+                lot_balance = self.cardinal.get_balance()
+                balance.available_rub = lot_balance.available_rub
+                balance.available_usd = lot_balance.available_usd
+                balance.available_eur = lot_balance.available_eur
+            except:
+                logger.warning("Не удалось получить доступный к выводу баланс со страницы лота.")  # locale
+                logger.debug("TRACEBACK", exc_info=True)
+            self.cardinal.balance = balance
         except:
             self.bot.edit_message_text(_("profile_updating_error"), new_msg.chat.id, new_msg.id)
             logger.debug("TRACEBACK", exc_info=True)
@@ -691,7 +703,7 @@ class TGBot:
         Активирует режим ввода сообщения для отправки его в чат FunPay.
         """
         split = c.data.split(":")
-        node_id = int(split[1])
+        node_id = split[1]  # токен чата (см. utils.chat_ref)
         try:
             username = split[2]
         except IndexError:
@@ -709,13 +721,15 @@ class TGBot:
         node_id, username = data["node_id"], data["username"]
         self.clear_state(message.chat.id, message.from_user.id, True)
         response_text = message.text.strip()
-        result = self.cardinal.send_message(node_id, response_text, username, watermark=False)
+        result = self.cardinal.send_message(utils.resolve_chat_ref(self.cardinal.account, node_id), response_text, username, watermark=False)
         if result:
             self.bot.reply_to(message, _("msg_sent", node_id, username),
-                              reply_markup=kb.reply(node_id, username, again=True, extend=True))
+                              reply_markup=kb.reply(node_id, username, again=True, extend=True,
+                                                    account=self.cardinal.account))
         else:
             self.bot.reply_to(message, _("msg_sending_error", node_id, username),
-                              reply_markup=kb.reply(node_id, username, again=True, extend=True))
+                              reply_markup=kb.reply(node_id, username, again=True, extend=True,
+                                                    account=self.cardinal.account))
 
     def act_upload_image(self, m: Message):
         """
@@ -816,31 +830,40 @@ class TGBot:
         Открывает меню ответа на сообщение (callback используется в кнопках "назад").
         """
         split = c.data.split(":")
-        node_id, username, again = int(split[1]), split[2], int(split[3])
+        node_id, username, again = split[1], split[2], int(split[3])
         extend = True if len(split) > 4 and int(split[4]) else False
         self.bot.edit_message_reply_markup(c.message.chat.id, c.message.id,
-                                           reply_markup=kb.reply(node_id, username, bool(again), extend))
+                                           reply_markup=kb.reply(node_id, username, bool(again), extend,
+                                                                 account=self.cardinal.account))
 
     def extend_new_message_notification(self, c: CallbackQuery):
         """
         "Расширяет" уведомление о новом сообщении.
         """
         chat_id, username = c.data.split(":")[1:]
+        account = self.cardinal.account
         try:
-            chat = self.cardinal.account.get_chat(int(chat_id))
+            # история и "покупатель смотрит" - через runner/, без загрузки HTML-страницы чата
+            node = utils.resolve_chat_ref(account, chat_id)
+            messages = account.get_chats_histories({node: username}).get(node, [])
+            saved = account.get_chat_by_id(node) if isinstance(node, int) else account.get_chat_by_node_name(node)
+            interlocutor_id = (saved.interlocutor_id if saved else None) \
+                or next((m.interlocutor_id for m in reversed(messages) if m.interlocutor_id), None)
+            viewing = account.get_buyer_viewing(interlocutor_id) if interlocutor_id else None
         except:
+            logger.debug("TRACEBACK", exc_info=True)
             self.bot.answer_callback_query(c.id)
             self.bot.send_message(c.message.chat.id, _("get_chat_error"))
             return
 
         text = ""
-        if chat.looking_link:
-            text += f"<b><i>{_('viewing')}:</i></b>\n<a href=\"{chat.looking_link}\">{chat.looking_text}</a>\n\n"
+        if viewing and viewing.link:
+            text += f"<b><i>{_('viewing')}:</i></b>\n<a href=\"{viewing.link}\">{utils.escape(viewing.text or '')}</a>\n\n"
 
-        text += utils.format_messages(self.cardinal, chat.messages[-10:])
+        text += utils.format_messages(self.cardinal, messages[-10:])
 
         self.bot.edit_message_text(text, c.message.chat.id, c.message.id,
-                                   reply_markup=kb.reply(int(chat_id), username, False, False))
+                                   reply_markup=kb.reply(chat_id, username, False, False, account=account))
 
     # Ордер
     def ask_confirm_refund(self, call: CallbackQuery):
@@ -848,7 +871,7 @@ class TGBot:
         Просит подтвердить возврат денег.
         """
         split = call.data.split(":")
-        order_id, node_id, username = split[1], int(split[2]), split[3]
+        order_id, node_id, username = split[1], split[2], split[3]
         keyboard = kb.new_order(order_id, username, node_id, confirmation=True)
         self.bot.edit_message_reply_markup(call.message.chat.id, call.message.id, reply_markup=keyboard)
         self.bot.answer_callback_query(call.id)
@@ -858,7 +881,7 @@ class TGBot:
         Отменяет возврат.
         """
         split = call.data.split(":")
-        order_id, node_id, username = split[1], int(split[2]), split[3]
+        order_id, node_id, username = split[1], split[2], split[3]
         keyboard = kb.new_order(order_id, username, node_id)
         self.bot.edit_message_reply_markup(call.message.chat.id, call.message.id, reply_markup=keyboard)
         self.bot.answer_callback_query(call.id)
@@ -868,7 +891,7 @@ class TGBot:
         Оформляет возврат за заказ.
         """
         split = c.data.split(":")
-        order_id, node_id, username = split[1], int(split[2]), split[3]
+        order_id, node_id, username = split[1], split[2], split[3]
         new_msg = None
         attempts = 3
         while attempts:
@@ -902,7 +925,7 @@ class TGBot:
 
     def open_order_menu(self, c: CallbackQuery):
         split = c.data.split(":")
-        node_id, username, order_id, no_refund = int(split[1]), split[2], split[3], bool(int(split[4]))
+        node_id, username, order_id, no_refund = split[1], split[2], split[3], bool(int(split[4]))
         self.bot.edit_message_reply_markup(c.message.chat.id, c.message.id,
                                            reply_markup=kb.new_order(order_id, username, node_id, no_refund=no_refund))
 

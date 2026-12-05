@@ -32,7 +32,7 @@ from FunPayAPI import utils as fp_utils
 from Utils import cardinal_tools
 import tg_bot.bot
 
-from threading import Thread
+from threading import Thread, Event, Lock
 
 logger = logging.getLogger("FPC")
 localizer = Localizer()
@@ -84,6 +84,28 @@ class PluginData:
 
 
 class Cardinal(object):
+    # Паузы между попытками (в секундах). Пауза растет вдвое с каждой неудачей до максимума, со случайным разбросом.
+    AUTH_BACKOFF_START = 5
+    """Первая пауза между проверками аккаунта при недействительном golden_key / блокировке."""
+    AUTH_BACKOFF_MAX = 20 * 60
+    """Максимальная пауза между проверками аккаунта при недействительном golden_key / блокировке."""
+    ERROR_BACKOFF_START = 5
+    """Первая пауза при прочих ошибках (сеть, 5xx, тайм-ауты)."""
+    ERROR_BACKOFF_MAX = 5 * 60
+    """Максимальная пауза при прочих ошибках (сеть, 5xx, тайм-ауты)."""
+    SESSION_ERROR_BACKOFF_START = 60
+    """Первая пауза до следующего обновления сессии, если оно не удалось из-за прочих ошибок."""
+    SESSION_ERROR_BACKOFF_MAX = 20 * 60
+    """Максимальная пауза до следующего обновления сессии, если оно не удалось из-за прочих ошибок."""
+    SESSION_UPDATE_INTERVAL = 60 * 60
+    """Интервал обновления сессии при нормальной работе."""
+    AUTH_ERROR_CHECK_INTERVAL = 60
+    """Не чаще скольких секунд ошибки авторизации в других потоках вызывают внеочередную проверку аккаунта."""
+    RAISE_NO_WAIT_DELAY_MIN = 5 * 60
+    """Минимальная задержка следующей попытки поднятия, если FunPay не вернул wait."""
+    RAISE_NO_WAIT_DELAY_MAX = 10 * 60
+    """Максимальная задержка следующей попытки поднятия, если FunPay не вернул wait."""
+
     def __new__(cls, *args, **kwargs):
         if not hasattr(cls, "instance"):
             cls.instance = super(Cardinal, cls).__new__(cls)
@@ -127,7 +149,17 @@ class Cardinal(object):
 
         self.account = FunPayAPI.Account(self.MAIN_CFG["FunPay"]["golden_key"],
                                          self.MAIN_CFG["FunPay"]["user_agent"],
-                                         proxy=self.proxy)
+                                         proxy=self.proxy,
+                                         client_name=f"FunPayCardinal/{self.VERSION}")
+        self.account.on_auth_error = self.__on_auth_error
+        # Работа с аккаунтом разрешена (сброшено - runner и автоподнятие приостановлены из-за проблем с авторизацией).
+        self.__account_ok = Event()
+        self.__account_ok.set()
+        self.__account_state_lock = Lock()
+        self.__auth_error_notified = False  # отправлено ли уведомление о текущей приостановке
+        self.__account_check_wakeup = Event()  # будит цикл проверки аккаунта (новый golden_key / ошибка авторизации)
+        self.__golden_key_changed = Event()  # будит ожидание повторной попытки на старте (новый golden_key)
+        self.__last_auth_error_check_request = -float("inf")  # time.monotonic() последней внеочередной проверки
         self.runner: FunPayAPI.Runner | None = None
         self.telegram: tg_bot.bot.TGBot | None = None
 
@@ -208,29 +240,151 @@ class Cardinal(object):
         self.disabled_plugins = cardinal_tools.load_disabled_plugins()
         self.pinned_plugins = cardinal_tools.load_pinned_plugins()
 
+    @property
+    def account_paused(self) -> bool:
+        """
+        Приостановлена ли работа с аккаунтом (runner и автоподнятие) из-за проблем с авторизацией?
+        """
+        return not self.__account_ok.is_set()
+
+    def __on_auth_error(self, error: FunPayAPI.exceptions.UnauthorizedError | None) -> None:
+        """
+        Вызывается FunPayAPI при ответе FunPay, указывающем на проблему с авторизацией (403, перенаправление на
+        страницу входа или блокировки), а также Runner'ом, когда список чатов / счетчики недоступны (data: false). Просит цикл обновления сессии проверить аккаунт через /api/account/get
+        (не чаще :attr:`AUTH_ERROR_CHECK_INTERVAL` и только если работа еще не приостановлена).
+        """
+        now = time.monotonic()
+        if self.account_paused or now - self.__last_auth_error_check_request < self.AUTH_ERROR_CHECK_INTERVAL:
+            return
+        self.__last_auth_error_check_request = now
+        self.__account_check_wakeup.set()
+
+    @staticmethod
+    def __format_utc_time(value: str | None) -> str | None:
+        """
+        Переводит время UTC в формате RFC 3339 (из API FunPay) в локальное время в формате бота.
+        Если разобрать не удалось, возвращает исходную строку.
+        """
+        if not value:
+            return value
+        try:
+            dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt.astimezone().strftime("%d.%m.%Y %H:%M:%S")
+        except ValueError:
+            return value
+
+    def __auth_error_reason(self, error: Exception) -> str:
+        if isinstance(error, FunPayAPI.exceptions.AccountBlockedError):
+            if error.ban:
+                return _("crd_reason_blocked", error.ban.get("reason"),
+                         self.__format_utc_time(error.ban.get("expires_at")) or _("crd_ban_forever"))
+            return _("crd_reason_blocked_unknown")
+        return _("crd_reason_unauthorized")
+
+    def pause_account_activity(self, error: Exception) -> None:
+        """
+        Приостанавливает runner и автоподнятие лотов из-за проблемы с авторизацией и один раз уведомляет
+        авторизованных пользователей Telegram.
+
+        :param error: исключение, из-за которого работа приостанавливается.
+        """
+        with self.__account_state_lock:
+            already_paused = self.account_paused
+            self.__account_ok.clear()
+            if self.runner:
+                self.runner.pause()
+            notify = not self.__auth_error_notified
+            self.__auth_error_notified = True
+        reason = self.__auth_error_reason(error)
+        if not already_paused:
+            logger.error(_("crd_auth_paused", reason))
+        if notify and self.telegram:
+            Thread(target=self.telegram.send_notification,
+                   args=(_("crd_auth_paused_tg", tg_bot.utils.escape(reason)),),
+                   kwargs={"notification_type": tg_bot.utils.NotificationTypes.critical, "pin": True},
+                   daemon=True).start()
+
+    def resume_account_activity(self) -> None:
+        """
+        Возобновляет работу runner'а и автоподнятия лотов после :meth:`pause_account_activity`.
+        """
+        with self.__account_state_lock:
+            was_paused = self.account_paused
+            was_notified = self.__auth_error_notified
+            self.__auth_error_notified = False
+            self.__account_ok.set()
+            if self.runner:
+                self.runner.resume()
+        if was_paused:
+            logger.info(_("crd_auth_resumed"))
+            if was_notified and self.telegram:
+                Thread(target=self.telegram.send_notification, args=(_("crd_auth_resumed_tg"),),
+                       kwargs={"notification_type": tg_bot.utils.NotificationTypes.critical},
+                       daemon=True).start()
+
+    def on_golden_key_changed(self) -> None:
+        """
+        Вызывается после успешной смены golden_key (команда /golden_key): сразу снимает паузу
+        и будит ожидающие проверки аккаунта.
+        """
+        self.resume_account_activity()
+        self.__golden_key_changed.set()
+        self.__account_check_wakeup.set()
+
+    def __wait_account_check(self, delay: float) -> None:
+        """
+        Ждет delay секунд или до вызова :meth:`on_golden_key_changed`.
+        """
+        logger.warning(_("crd_try_again_in_n_secs", round(delay)))
+        self.__golden_key_changed.wait(delay)
+        self.__golden_key_changed.clear()
+
+    @staticmethod
+    def __log_request_error(error: Exception, timeout_text: str, unexpected_text: str) -> None:
+        """
+        Пишет в лог ошибку запроса к FunPay (кроме ошибок авторизации - они обрабатываются отдельно).
+
+        :param error: исключение.
+        :param timeout_text: текст для тайм-аута.
+        :param unexpected_text: текст для непредвиденной ошибки.
+        """
+        if isinstance(error, (TimeoutError, requests.exceptions.Timeout)):
+            logger.error(timeout_text)
+        elif isinstance(error, FunPayAPI.exceptions.RequestFailedError):
+            logger.error(error.short_str())
+            logger.debug(error)
+        else:
+            logger.error(unexpected_text)
+        logger.debug("TRACEBACK", exc_info=True)
+
     def __init_account(self) -> None:
         """
         Инициализирует класс аккаунта (self.account)
         """
+        self.__golden_key_changed.clear()
+        auth_attempt = 0
+        error_attempt = 0
         while True:
             try:
                 self.account.get()
-                self.balance = self.get_balance()
+                self.balance = self.account.balance  # из /api/account/get - без доп. запроса
                 greeting_text = cardinal_tools.create_greeting_text(self)
                 cardinal_tools.set_console_title(f"FunPay Cardinal - {self.account.username} ({self.account.id})")
                 for line in greeting_text.split("\n"):
                     logger.info(line)
+                self.resume_account_activity()
                 break
-            except TimeoutError:
-                logger.error(_("crd_acc_get_timeout_err"))
-            except (FunPayAPI.exceptions.UnauthorizedError, FunPayAPI.exceptions.RequestFailedError) as e:
+            except FunPayAPI.exceptions.UnauthorizedError as e:
                 logger.error(e.short_str())
-                logger.debug(f"TRACEBACK {e.short_str()}")
-            except:
-                logger.error(_("crd_acc_get_unexpected_err"))
-                logger.debug("TRACEBACK", exc_info=True)
-            logger.warning(_("crd_try_again_in_n_secs", 2))
-            time.sleep(2)
+                logger.debug(e)
+                self.pause_account_activity(e)
+                delay = fp_utils.backoff_delay(auth_attempt, self.AUTH_BACKOFF_START, self.AUTH_BACKOFF_MAX)
+                auth_attempt += 1
+            except Exception as e:
+                self.__log_request_error(e, _("crd_acc_get_timeout_err"), _("crd_acc_get_unexpected_err"))
+                delay = fp_utils.backoff_delay(error_attempt, self.ERROR_BACKOFF_START, self.ERROR_BACKOFF_MAX)
+                error_attempt += 1
+            self.__wait_account_check(delay)
 
     def __update_profile(self, infinite_polling: bool = True, attempts: int = 0, update_telegram_profile: bool = True,
                          update_main_profile: bool = True) -> bool:
@@ -247,24 +401,35 @@ class Cardinal(object):
         """
         logger.info(_("crd_getting_profile_data"))
         # Получаем категории аккаунта.
-        while attempts or infinite_polling:
+        max_attempts = attempts
+        auth_attempt = 0
+        error_attempt = 0
+        while True:
+            if not infinite_polling and attempts <= 0:
+                logger.error(_("crd_profile_get_too_many_attempts_err", max_attempts))
+                return False
             try:
                 profile = self.account.get_user(self.account.id)
                 break
-            except TimeoutError:
-                logger.error(_("crd_profile_get_timeout_err"))
-            except FunPayAPI.exceptions.RequestFailedError as e:
+            except FunPayAPI.exceptions.UnauthorizedError as e:
                 logger.error(e.short_str())
                 logger.debug(e)
-            except:
-                logger.error(_("crd_profile_get_unexpected_err"))
-                logger.debug("TRACEBACK", exc_info=True)
+                if infinite_polling:
+                    self.pause_account_activity(e)
+                delay = fp_utils.backoff_delay(auth_attempt, self.AUTH_BACKOFF_START, self.AUTH_BACKOFF_MAX)
+                auth_attempt += 1
+            except Exception as e:
+                self.__log_request_error(e, _("crd_profile_get_timeout_err"), _("crd_profile_get_unexpected_err"))
+                delay = fp_utils.backoff_delay(error_attempt, self.ERROR_BACKOFF_START, self.ERROR_BACKOFF_MAX)
+                error_attempt += 1
             attempts -= 1
-            logger.warning(_("crd_try_again_in_n_secs", 2))
-            time.sleep(2)
-        else:
-            logger.error(_("crd_profile_get_too_many_attempts_err", attempts))
-            return False
+            if infinite_polling:
+                self.__wait_account_check(delay)
+            elif attempts > 0:
+                logger.warning(_("crd_try_again_in_n_secs", round(delay)))
+                time.sleep(delay)
+        if infinite_polling:
+            self.resume_account_activity()
 
         if update_main_profile:
             self.profile = profile
@@ -318,10 +483,15 @@ class Cardinal(object):
                 next_call = saved_time if saved_time < next_call else next_call
                 continue
 
+            if self.account_paused:
+                break
+
             # В любом другом случае пытаемся поднять лоты всех категорий, относящихся к игре
             raise_ok = False
             error_text = ""
             time_delta = ""
+            # Если FunPay не сообщил время ожидания (wait) - следующая попытка для этой игры через 5-10 мин.
+            no_wait_delay = random.randint(self.RAISE_NO_WAIT_DELAY_MIN, self.RAISE_NO_WAIT_DELAY_MAX)
             try:
                 wait_time = self.account.raise_lots(subcat.category.id)
                 logger.info(_("crd_lots_raised", subcat.category.name))
@@ -329,7 +499,11 @@ class Cardinal(object):
                 last_time = self.raised_time.get(subcat.category.id)
                 self.raised_time[subcat.category.id] = new_time = int(time.time())  # locale
                 time_delta = "" if not last_time else f" Последнее поднятие: {cardinal_tools.time_to_str(new_time - last_time)} назад."
-                error_text = f"Подождите {cardinal_tools.time_to_str(wait_time)}."
+                if wait_time is None:
+                    wait_time = no_wait_delay
+                    error_text = ""
+                else:
+                    error_text = f"Подождите {cardinal_tools.time_to_str(wait_time)}."
             except FunPayAPI.exceptions.RaiseError as e:
                 if e.error_message is not None:
                     error_text = e.error_message
@@ -338,21 +512,20 @@ class Cardinal(object):
                                      cardinal_tools.time_to_str(e.wait_time)))
                     wait_time = e.wait_time
                 else:
-                    logger.error(_("crd_raise_unexpected_err", subcat.category.name))
-                    time.sleep(10)
-                    wait_time = 1
+                    wait_time = no_wait_delay
+                    logger.error(_("crd_raise_unexpected_err", subcat.category.name,
+                                   cardinal_tools.time_to_str(wait_time)))
             except Exception as e:
-                t = 10
+                wait_time = no_wait_delay
                 if isinstance(e, FunPayAPI.exceptions.RequestFailedError) and e.status_code in (503, 403, 429):
-                    logger.warning(_("crd_raise_status_code_err", e.status_code, subcat.category.name))
-                    t = 60
+                    logger.warning(_("crd_raise_status_code_err", e.status_code, subcat.category.name,
+                                     cardinal_tools.time_to_str(wait_time)))
                 else:
-                    logger.error(_("crd_raise_unexpected_err", subcat.category.name))
+                    logger.error(_("crd_raise_unexpected_err", subcat.category.name,
+                                   cardinal_tools.time_to_str(wait_time)))
                 logger.debug("TRACEBACK", exc_info=True)
-                time.sleep(t)
-                wait_time = 1
             next_time = time.time() + wait_time + 1
-            time.sleep(2)
+            time.sleep(5)
             self.raise_time[subcat.category.id] = next_time
             next_call = next_time if next_time < next_call else next_call
             if raise_ok:
@@ -550,31 +723,36 @@ class Cardinal(object):
 
     def update_session(self, attempts: int = 3) -> bool:
         """
-        Обновляет данные аккаунта (баланс, токены и т.д.)
+        Обновляет данные аккаунта (токены, статус блокировки и т.д.) через /api/account/get.
+        При недействительном golden_key / блокировке аккаунта приостанавливает runner и автоподнятие лотов
+        (см. :meth:`pause_account_activity`), при успехе - возобновляет.
 
         :param attempts: кол-во попыток.
 
         :return: True, если удалось обновить данные, False - если нет.
         """
-        while attempts:
+        error_attempt = 0
+        while attempts > 0:
             try:
                 self.account.get(update_phpsessid=True)
                 logger.info(_("crd_session_updated"))
+                self.resume_account_activity()
                 return True
-            except TimeoutError:
-                logger.warning(_("crd_session_timeout_err"))
-            except (FunPayAPI.exceptions.UnauthorizedError, FunPayAPI.exceptions.RequestFailedError) as e:
-                logger.error(e.short_str)
+            except FunPayAPI.exceptions.UnauthorizedError as e:
+                logger.error(e.short_str())
                 logger.debug(e)
-            except:
-                logger.error(_("crd_session_unexpected_err"))
-                logger.debug("TRACEBACK", exc_info=True)
+                self.pause_account_activity(e)
+                return False
+            except Exception as e:
+                self.__log_request_error(e, _("crd_session_timeout_err"), _("crd_session_unexpected_err"))
             attempts -= 1
-            logger.warning(_("crd_try_again_in_n_secs", 2))
-            time.sleep(2)
-        else:
-            logger.error(_("crd_session_no_more_attempts_err"))
-            return False
+            if attempts > 0:
+                delay = fp_utils.backoff_delay(error_attempt, self.ERROR_BACKOFF_START, self.ERROR_BACKOFF_MAX)
+                error_attempt += 1
+                logger.warning(_("crd_try_again_in_n_secs", round(delay)))
+                time.sleep(delay)
+        logger.error(_("crd_session_no_more_attempts_err"))
+        return False
 
     # Бесконечные циклы
     def process_events(self):
@@ -613,6 +791,7 @@ class Cardinal(object):
                 if not self.MAIN_CFG["FunPay"].getboolean("autoRaise"):
                     time.sleep(10)
                     continue
+                self.__account_ok.wait()
                 next_time = self.raise_lots()
                 delay = next_time - int(time.time())
                 if delay <= 0:
@@ -620,17 +799,37 @@ class Cardinal(object):
                 time.sleep(delay)
             except:
                 logger.debug("TRACEBACK", exc_info=True)
+                time.sleep(random.randint(self.RAISE_NO_WAIT_DELAY_MIN, self.RAISE_NO_WAIT_DELAY_MAX))
 
     def update_session_loop(self):
         """
         Запускает бесконечный цикл обновления данных о пользователе.
         """
         logger.info(_("crd_session_loop_started"))
-        sleep_time = 3600
+        # Ошибки авторизации, полученные до запуска цикла (на старте), уже обработаны в __init_account.
+        self.__account_check_wakeup.clear()
+        sleep_time = self.SESSION_UPDATE_INTERVAL
+        auth_attempt = 0
+        error_attempt = 0
         while True:
-            time.sleep(sleep_time)
+            # Просыпаемся по таймеру, после смены golden_key или при ошибке авторизации в другом потоке.
+            self.__account_check_wakeup.wait(sleep_time)
+            self.__account_check_wakeup.clear()
             result = self.update_session()
-            sleep_time = 60 if not result else 3600
+            # Ошибки авторизации, возникшие во время самой проверки, не должны будить цикл повторно.
+            self.__account_check_wakeup.clear()
+            if result:
+                sleep_time = self.SESSION_UPDATE_INTERVAL
+                auth_attempt = error_attempt = 0
+            elif self.account_paused:
+                sleep_time = fp_utils.backoff_delay(auth_attempt, self.AUTH_BACKOFF_START, self.AUTH_BACKOFF_MAX)
+                auth_attempt += 1
+                logger.warning(_("crd_try_again_in_n_secs", round(sleep_time)))
+            else:
+                sleep_time = fp_utils.backoff_delay(error_attempt, self.SESSION_ERROR_BACKOFF_START,
+                                                    self.SESSION_ERROR_BACKOFF_MAX)
+                error_attempt += 1
+                logger.warning(_("crd_try_again_in_n_secs", round(sleep_time)))
 
     # Управление процессом
     def init(self):
@@ -676,6 +875,8 @@ class Cardinal(object):
 
         self.__init_account()
         self.runner = FunPayAPI.Runner(self.account, self.old_mode_enabled)
+        # data: false у списка чатов / счетчиков - проверяем аккаунт тем же циклом, что и при ошибках авторизации
+        self.runner.on_session_unavailable = lambda: self.__on_auth_error(None)
         self.__update_profile()
         self.run_handlers(self.post_init_handlers, (self,))
         return self

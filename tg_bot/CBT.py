@@ -209,7 +209,8 @@ offset:int - смещение списка файлов с товарами.
 EDIT_PRODUCTS_FILE = "20"
 """
 Callback для открытия меню редактирования файла с товарами.
-Использование: CBT.EDIT_PRODUCTS_FILE:file_index:offset
+Использование: CBT.EDIT_PRODUCTS_FILE:file_index:offset:tag
+(tag - cardinal_tools.products_file_tag(имя файла): защищает от смены файла под индексом)
 
 file_index: int - числовой индекс файла с товарами.
 offset: int - смещение списка файлов с товарами.
@@ -234,7 +235,7 @@ User-state: ожидается сообщение с названием ново
 ADD_PRODUCTS_TO_FILE = "23"
 """
 Callback для активации режима ввода товаров для последующего добавления их в товарный файл.
-Использование: CBT.ADD_PRODUCTS_TO_FILE:file_index:index:offset:previous_page
+Использование: CBT.ADD_PRODUCTS_TO_FILE:file_index:index:offset:previous_page:tag
 
 file_index: int - числовой индекс файла с товарами.
 element_index: int - числовой индекс файла с товарами / лота с автовыдачей.

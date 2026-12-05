@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from cardinal import Cardinal
+    from FunPayAPI.account import Account
 
 from telebot.types import InlineKeyboardMarkup as K, InlineKeyboardButton as B
 import configparser
@@ -19,6 +20,7 @@ import time
 import unicodedata
 import Utils.cardinal_tools
 from locales.localizer import Localizer
+from FunPayAPI.common.utils import interlocutor_id_from_node_name, node_name_from_ids
 from tg_bot import CBT
 
 localizer = Localizer()
@@ -59,6 +61,64 @@ class NotificationTypes:
     """Не отключаемые критически важные уведомления (только авторизованные юзеры и чаты)."""
     important_announcement = "14"
     """Не отключаемые новости/объявления (все возможные чаты)."""
+
+
+def is_chat_ref(value: int | str) -> bool:
+    """
+    Является ли значение токеном чата из :func:`chat_ref` (числовой ID чата или u<ID собеседника)?
+    """
+    value = str(value)
+    return value.isdigit() or (value.startswith("u") and value[1:].isdigit())
+
+
+def chat_ref(account: Account | None, chat_id: int | str) -> str:
+    """
+    Токен чата для callback_data кнопок: числовой ID чата, если он известен, иначе u<ID собеседника>
+    (из буквенного ID чата users-X-Y). Токен короткий и не упирается в лимит callback_data (64 байта).
+    Готовый токен возвращается без изменений.
+
+    :param account: аккаунт FunPay. Нужен только для буквенного ID чата.
+    :param chat_id: числовой ID чата, буквенный ID чата (users-X-Y) или готовый токен.
+
+    :raises ValueError: передан буквенный ID чата без аккаунта.
+    """
+    chat_id = str(chat_id)
+    if is_chat_ref(chat_id):
+        return chat_id
+    if account is None:
+        raise ValueError(f"Для буквенного ID чата ({chat_id}) нужен account.")
+    if chat := account.get_chat_by_node_name(chat_id):
+        return str(chat.id)
+    interlocutor_id = interlocutor_id_from_node_name(chat_id, account.id)
+    return f"u{interlocutor_id}" if interlocutor_id is not None else chat_id
+
+
+def resolve_chat_ref(account: Account | None, ref: int | str) -> int | str:
+    """
+    Чат для отправки сообщения по токену из :func:`chat_ref`: буквенный ID чата (users-X-Y).
+    Числовой ID чата остается числовым, если чата нет в списке чатов (или аккаунт не передан).
+
+    :param account: аккаунт FunPay. Без него токен u<ID собеседника> не разобрать.
+    :param ref: токен чата (старые кнопки содержат числовой ID чата - он тоже поддерживается).
+
+    :raises ValueError: передан токен u<ID собеседника> без аккаунта.
+    """
+    ref = str(ref)
+    if ref.isdigit():
+        return account.get_chat_node_name(int(ref)) if account else int(ref)
+    if is_chat_ref(ref):
+        if account is None:
+            raise ValueError(f"Для токена чата ({ref}) нужен account.")
+        return node_name_from_ids(account.id, ref[1:])
+    return ref
+
+
+def chat_link(account: Account | None, ref: int | str) -> str:
+    """
+    Ссылка на чат по токену из :func:`chat_ref`: по числовому ID чата, если он известен,
+    иначе по буквенному ID (users-X-Y) - FunPay открывает чат и по нему.
+    """
+    return f"https://funpay.com/chat/?node={resolve_chat_ref(account, ref)}"
 
 
 def load_authorized_users() -> dict[int, dict[str, bool | None | str]]:
@@ -386,18 +446,23 @@ def generate_profile_text(cardinal: Cardinal) -> str:
 
     :return: сгенерированный текст с информацией об аккаунте.
     """
-    account = cardinal.account  # locale
+    account = cardinal.account
     balance = cardinal.balance
-    return f"""Статистика аккаунта <b><i>{account.username}</i></b>
 
-<b>ID:</b> <code>{account.id}</code>
-<b>Незавершенных заказов:</b> <code>{account.active_sales}</code>
-<b>Баланс:</b> 
-    <b>₽:</b> <code>{balance.total_rub}₽</code>, доступно для вывода <code>{balance.available_rub}₽</code>.
-    <b>$:</b> <code>{balance.total_usd}$</code>, доступно для вывода <code>{balance.available_usd}$</code>.
-    <b>€:</b> <code>{balance.total_eur}€</code>, доступно для вывода <code>{balance.available_eur}€</code>.
+    def line(sign: str, total: float | None, available: float | None) -> str:
+        # поля, о которых нет информации (None), не выводим
+        text = _("profile_balance", sign, total if total is not None else "?", sign)
+        if available is not None:
+            text += _("profile_available", available, sign)
+        return text + "."
 
-<i>Обновлено:</i>  <code>{time.strftime('%H:%M:%S', time.localtime(account.last_update))}</code>"""
+    lines = [line("₽", balance.total_rub, balance.available_rub),
+             line("$", balance.total_usd, balance.available_usd),
+             line("€", balance.total_eur, balance.available_eur)]
+    if balance.deals is not None:
+        lines.append(_("profile_deals", balance.deals))
+    return _("profile_text", account.username, account.id, "\n".join(lines) + "\n",
+             time.strftime('%H:%M:%S', time.localtime(account.last_update)))
 
 
 def generate_lot_info_text(lot_obj: configparser.SectionProxy) -> str:

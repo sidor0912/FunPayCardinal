@@ -116,6 +116,7 @@ def init_proxy_cp(crd: Cardinal, *args):
         crd.save_config(crd.MAIN_CFG, "configs/_main.cfg")
         if crd.MAIN_CFG["Proxy"].getboolean("enable"):
             crd.account.proxy = proxy_dict
+            crd.proxy = proxy_dict  # чтобы и новые аккаунты (проверка golden_key) шли через выбранный прокси
         open_proxy_list(c)
 
     def delete_proxy(c: CallbackQuery):
@@ -134,7 +135,8 @@ def init_proxy_cp(crd: Cardinal, *args):
                 cache_proxy_dict(crd.proxy_dict)
                 if proxy in pr_dict:
                     del pr_dict[proxy]
-                logger.info(f"Прокси {proxy} удалены.")
+                # без логина и пароля: лог отправляется в Telegram (/logs) и пересылается при обращениях
+                logger.info(f"Прокси {proxy.rsplit('@', 1)[-1]} удалены.")
             else:
                 bot.answer_callback_query(c.id, _("proxy_undeletable"), show_alert=True)
                 return

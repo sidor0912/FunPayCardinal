@@ -47,12 +47,23 @@ class ChatShortcut(BaseOrderInfo):
 
     :param determine_msg_type: определять ли тип последнего сообщения?
     :type determine_msg_type: :obj:`bool`, опционально
+
+    :param node_name: буквенный ID чата (data-name, например users-123-456), если FunPay его отдал.
+    :type node_name: :obj:`str` or :obj:`None`, опционально
+
+    :param interlocutor_id: ID собеседника (из node_name, без ID текущего аккаунта) или None, если определить не удалось.
+    :type interlocutor_id: :obj:`int` or :obj:`None`, опционально
     """
 
     def __init__(self, id_: int, name: str, last_message_text: str, node_msg_id: int, user_msg_id: int,
-                 unread: bool, html: str, determine_msg_type: bool = True):
+                 unread: bool, html: str, determine_msg_type: bool = True, node_name: str | None = None,
+                 interlocutor_id: int | None = None):
         self.id: int = id_
         """ID чата."""
+        self.node_name: str | None = node_name or None
+        """Буквенный ID чата (data-name, например users-123-456)."""
+        self.interlocutor_id: int | None = interlocutor_id
+        """ID собеседника или None, если определить не удалось."""
         self.name: str | None = name if name else None
         """Название чата (никнейм собеседника)."""
         self.last_message_text: str = last_message_text
@@ -231,19 +242,25 @@ class Message(BaseOrderInfo):
 
     :param determine_msg_type: определять ли тип сообщения.
     :type determine_msg_type: :obj:`bool`, опционально
+
+    :param node_name: буквенный ID чата из ответа FunPay (node.name, например users-123-456 или flood-...).
+    :type node_name: :obj:`str` or :obj:`None`, опционально
     """
 
     def __init__(self, id_: int, text: str | None, chat_id: int | str, chat_name: str | None,
                  interlocutor_id: int | None,
                  author: str | None, author_id: int, html: str,
                  image_link: str | None = None, image_name: str | None = None,
-                 determine_msg_type: bool = True, badge_text: Optional[str] = None, tag: Optional[str] = None):
+                 determine_msg_type: bool = True, badge_text: Optional[str] = None, tag: Optional[str] = None,
+                 node_name: str | None = None):
         self.id: int = id_
         """ID сообщения."""
         self.text: str | None = text
         """Текст сообщения."""
         self.chat_id: int | str = chat_id
         """ID чата."""
+        self.node_name: str | None = node_name or None
+        """Буквенный ID чата из ответа FunPay (users-X-Y, flood-... и т.д.) или None, если его нет."""
         self.chat_name: str | None = chat_name
         """Название чата."""
         self.interlocutor_id: int | None = interlocutor_id
@@ -419,6 +436,11 @@ class OrderShortcut(BaseOrderInfo):
         """HTML код виджета заказа."""
         BaseOrderInfo.__init__(self)
 
+    @property
+    def node_name(self) -> str | int:
+        """Буквенный ID чата заказа (users-X-Y). То же, что :attr:`chat_id` - для единообразия с сообщениями и чатами."""
+        return self.chat_id
+
     def parse_amount(self) -> int:
         """
         Парсит кол-во купленного товара (ищет подстроку по регулярному выражению).
@@ -546,6 +568,11 @@ class Order:
         """Выбранная сторона."""
         self.order_secrets: list[str] = order_secrets
         """Список товаров автовыдачи FunPay заказа."""
+
+    @property
+    def node_name(self) -> str | int:
+        """Буквенный ID чата заказа (users-X-Y). То же, что :attr:`chat_id` - для единообразия с сообщениями и чатами."""
+        return self.chat_id
 
     def get_field(self, key: str) -> LotField | None:
         """
@@ -1494,36 +1521,51 @@ class Balance:
     """
     Данный класс представляет информацию о балансе аккаунта.
 
+    Значения, о которых нет информации, равны None:
+    - :meth:`FunPayAPI.account.Account.get_balance` (страница лота): общий и доступный к выводу баланс,
+      deals - None;
+    - :meth:`FunPayAPI.account.Account.get_api_balance` / :attr:`FunPayAPI.account.Account.balance`
+      (`/api/account/get`): общий баланс и баланс сделок, available_* - None.
+
     :param total_rub: общий рублёвый баланс.
-    :type total_rub: :obj:`float`
+    :type total_rub: :obj:`float` or :obj:`None`
 
     :param available_rub: доступный к выводу рублёвый баланс.
-    :type available_rub: :obj:`float`
+    :type available_rub: :obj:`float` or :obj:`None`
 
     :param total_usd: общий долларовый баланс.
-    :type total_usd: :obj:`float`
+    :type total_usd: :obj:`float` or :obj:`None`
 
     :param available_usd: доступный к выводу долларовый баланс.
-    :type available_usd: :obj:`float`
+    :type available_usd: :obj:`float` or :obj:`None`
 
     :param total_eur: общий евро баланс.
-    :param available_eur: :obj:`float`
+    :type total_eur: :obj:`float` or :obj:`None`
+
+    :param available_eur: доступный к выводу евро баланс.
+    :type available_eur: :obj:`float` or :obj:`None`
+
+    :param deals: баланс сделок (только в рублях).
+    :type deals: :obj:`float` or :obj:`None`
     """
 
-    def __init__(self, total_rub: float, available_rub: float, total_usd: float, available_usd: float,
-                 total_eur: float, available_eur: float):
-        self.total_rub: float = total_rub
+    def __init__(self, total_rub: float | None, available_rub: float | None, total_usd: float | None,
+                 available_usd: float | None, total_eur: float | None, available_eur: float | None,
+                 deals: float | None = None):
+        self.total_rub: float | None = total_rub
         """Общий рублёвый баланс."""
-        self.available_rub: float = available_rub
-        """Доступный к выводу рублёвый баланс."""
-        self.total_usd: float = total_usd
+        self.available_rub: float | None = available_rub
+        """Доступный к выводу рублёвый баланс (None - нет информации)."""
+        self.total_usd: float | None = total_usd
         """Общий долларовый баланс."""
-        self.available_usd: float = available_usd
-        """Доступный к выводу долларовый баланс."""
-        self.total_eur: float = total_eur
+        self.available_usd: float | None = available_usd
+        """Доступный к выводу долларовый баланс (None - нет информации)."""
+        self.total_eur: float | None = total_eur
         """Общий евро баланс."""
-        self.available_eur: float = available_eur
-        """Доступный к выводу евро баланс."""
+        self.available_eur: float | None = available_eur
+        """Доступный к выводу евро баланс (None - нет информации)."""
+        self.deals: float | None = deals
+        """Баланс сделок в рублях (None - нет информации)."""
 
 
 class PaymentMethod:

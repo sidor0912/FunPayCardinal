@@ -7,11 +7,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from cardinal import Cardinal
+    from FunPayAPI.account import Account
 
 from telebot.types import InlineKeyboardMarkup as K, InlineKeyboardButton as B
 
 from tg_bot import CBT, MENU_CFG
-from tg_bot.utils import NotificationTypes, bool_to_text, add_navigation_buttons
+from tg_bot.utils import NotificationTypes, bool_to_text, add_navigation_buttons, chat_ref, chat_link
 
 import Utils
 from locales.localizer import Localizer
@@ -411,44 +412,52 @@ def products_files_list(offset: int) -> K:
     :return: объект клавиатуры со списком товарных файлов.
     """
     keyboard = K()
-    files = os.listdir("storage/products")[offset:offset + MENU_CFG.PF_BTNS_AMOUNT]
+    all_files = Utils.cardinal_tools.products_files()
+    files = all_files[offset:offset + MENU_CFG.PF_BTNS_AMOUNT]
     if not files and offset != 0:
         offset = 0
-        files = os.listdir("storage/products")[offset:offset + 5]
+        files = all_files[offset:offset + MENU_CFG.PF_BTNS_AMOUNT]
 
     for index, name in enumerate(files):
         amount = Utils.cardinal_tools.count_products(f"storage/products/{name}")
-        keyboard.add(B(f"{amount} {_('gl_pcs')}, {name}", None, f"{CBT.EDIT_PRODUCTS_FILE}:{offset + index}:{offset}"))
+        keyboard.add(B(f"{amount} {_('gl_pcs')}, {name}", None,
+                       f"{CBT.EDIT_PRODUCTS_FILE}:{offset + index}:{offset}:"
+                       f"{Utils.cardinal_tools.products_file_tag(name)}"))
 
     keyboard = add_navigation_buttons(keyboard, offset, MENU_CFG.PF_BTNS_AMOUNT, len(files),
-                                      len(os.listdir("storage/products")), CBT.PRODUCTS_FILES_LIST)
+                                      len(all_files), CBT.PRODUCTS_FILES_LIST)
 
     keyboard.add(B(_("ad_to_ad"), None, f"{CBT.CATEGORY}:ad")) \
         .add(B(_("ad_to_mm"), None, CBT.MAIN))
     return keyboard
 
 
-def products_file_edit(file_number: int, offset: int, confirmation: bool = False) \
-        -> K:
+def products_file_edit(file_number: int, offset: int, confirmation: bool = False,
+                       file_name: str | None = None) -> K:
     """
-    Генерирует клавиатуру изменения товарного файла (CBT.EDIT_PRODUCTS_FILE:<file_index>:<offset>).
+    Генерирует клавиатуру изменения товарного файла (CBT.EDIT_PRODUCTS_FILE:<file_index>:<offset>:<tag>).
 
-    :param file_number: номер файла.
+    :param file_number: номер файла (индекс в Utils.cardinal_tools.products_files()).
     :param offset: смещение списка товарных файлов.
     :param confirmation: включить ли в клавиатуру подтверждение удаления файла.
+    :param file_name: имя файла (для метки в кнопках). По умолчанию - файл с индексом file_number.
 
     :return: объект клавиатуры изменения товарного файла.
     """
+    if file_name is None:
+        file_name = Utils.cardinal_tools.products_files()[file_number]
+    tag = Utils.cardinal_tools.products_file_tag(file_name)
     keyboard = K() \
-        .add(B(_("gf_add_goods"), None, f"{CBT.ADD_PRODUCTS_TO_FILE}:{file_number}:{file_number}:{offset}:0")) \
-        .add(B(_("gf_download"), None, f"download_products_file:{file_number}:{offset}"))
+        .add(B(_("gf_add_goods"), None,
+               f"{CBT.ADD_PRODUCTS_TO_FILE}:{file_number}:{file_number}:{offset}:0:{tag}")) \
+        .add(B(_("gf_download"), None, f"download_products_file:{file_number}:{offset}:{tag}"))
     if not confirmation:
-        keyboard.add(B(_("gl_delete"), None, f"del_products_file:{file_number}:{offset}"))
+        keyboard.add(B(_("gl_delete"), None, f"del_products_file:{file_number}:{offset}:{tag}"))
     else:
-        keyboard.row(B(_("gl_yes"), None, f"confirm_del_products_file:{file_number}:{offset}"),
-                     B(_("gl_no"), None, f"{CBT.EDIT_PRODUCTS_FILE}:{file_number}:{offset}"))
+        keyboard.row(B(_("gl_yes"), None, f"confirm_del_products_file:{file_number}:{offset}:{tag}"),
+                     B(_("gl_no"), None, f"{CBT.EDIT_PRODUCTS_FILE}:{file_number}:{offset}:{tag}"))
     keyboard.row(B(_("gl_back"), None, f"{CBT.PRODUCTS_FILES_LIST}:{offset}"),
-                 B(_("gl_refresh"), None, f"{CBT.EDIT_PRODUCTS_FILE}:{file_number}:{offset}"))
+                 B(_("gl_refresh"), None, f"{CBT.EDIT_PRODUCTS_FILE}:{file_number}:{offset}:{tag}"))
     return keyboard
 
 
@@ -528,10 +537,13 @@ def edit_lot(c: Cardinal, lot_number: int, offset: int) -> K:
         if file_name not in os.listdir("storage/products"):
             with open(f"storage/products/{file_name}", "w", encoding="utf-8"):
                 pass
-        file_number = os.listdir("storage/products").index(file_name)
+        files = Utils.cardinal_tools.products_files()
+        file_number = files.index(file_name) if file_name in files else 0
+        tag = Utils.cardinal_tools.products_file_tag(file_name)
 
         kb.row(B(_("ea_link_goods_file"), None, f"{CBT.BIND_PRODUCTS_FILE}:{lot_number}:{offset}"),
-               B(_("gf_add_goods"), None, f"{CBT.ADD_PRODUCTS_TO_FILE}:{file_number}:{lot_number}:{offset}:1"))
+               B(_("gf_add_goods"), None,
+                 f"{CBT.ADD_PRODUCTS_TO_FILE}:{file_number}:{lot_number}:{offset}:1:{tag}"))
 
     p = {
         "ad": (c.MAIN_CFG["FunPay"].getboolean("autoDelivery"), "disable"),
@@ -556,8 +568,8 @@ def edit_lot(c: Cardinal, lot_number: int, offset: int) -> K:
 
 
 # Прочее
-def new_order(order_id: str, username: str, node_id: int,
-              confirmation: bool = False, no_refund: bool = False) -> K:
+def new_order(order_id: str, username: str, node_id: int | str,
+              confirmation: bool = False, no_refund: bool = False, account: Account | None = None) -> K:
     """
     Генерирует клавиатуру для сообщения о новом заказе.
 
@@ -566,9 +578,11 @@ def new_order(order_id: str, username: str, node_id: int,
     :param node_id: ID чата с покупателем.
     :param confirmation: заменить ли кнопку "Вернуть деньги" на подтверждение "Да" / "Нет"?
     :param no_refund: убрать ли кнопки, связанные с возвратом денег?
+    :param account: аккаунт FunPay. Нужен, если node_id - буквенный ID чата (users-X-Y).
 
     :return: объект клавиатуры для сообщения о новом заказе.
     """
+    node_id = chat_ref(account, node_id)  # числовой ID чата или u<ID собеседника>
     kb = K()
     if not no_refund:
         if confirmation:
@@ -584,7 +598,8 @@ def new_order(order_id: str, username: str, node_id: int,
     return kb
 
 
-def reply(node_id: int, username: str, again: bool = False, extend: bool = False) -> K:
+def reply(node_id: int | str, username: str, again: bool = False, extend: bool = False,
+          account: Account | None = None) -> K:
     """
     Генерирует клавиатуру для отправки сообщения в чат FunPay.
 
@@ -592,14 +607,16 @@ def reply(node_id: int, username: str, again: bool = False, extend: bool = False
     :param username: никнейм пользователя, с которым ведется переписка.
     :param again: заменить текст "Отправить" на "Отправить еще"?
     :param extend: добавить ли кнопку "Расширить"?
+    :param account: аккаунт FunPay. Нужен, если node_id - буквенный ID чата (users-X-Y) или токен u<ID собеседника>.
 
     :return: объект клавиатуры для отправки сообщения в чат FunPay.
     """
+    node_id = chat_ref(account, node_id)  # числовой ID чата или u<ID собеседника>
     bts = [B(_("msg_reply2") if again else _("msg_reply"), None, f"{CBT.SEND_FP_MESSAGE}:{node_id}:{username}"),
            B(_("msg_templates"), None, f"{CBT.TMPLT_LIST_ANS_MODE}:0:{node_id}:{username}:{int(again)}:{int(extend)}")]
     if extend:
         bts.append(B(_("msg_more"), None, f"{CBT.EXTEND_CHAT}:{node_id}:{username}"))
-    bts.append(B(f"🌐 {username}", url=f"https://funpay.com/chat/?node={node_id}"))
+    bts.append(B(f"🌐 {username}", url=chat_link(account, node_id)))
     kb = K() \
         .row(*bts)
     return kb
@@ -646,7 +663,7 @@ def edit_template(c: Cardinal, template_index: int, offset: int) -> K:
     return kb
 
 
-def templates_list_ans_mode(c: Cardinal, offset: int, node_id: int, username: str, prev_page: int,
+def templates_list_ans_mode(c: Cardinal, offset: int, node_id: int | str, username: str, prev_page: int,
                             extra: list | None = None):
     """
     Генерирует клавиатуру со списком шаблонов ответов.
@@ -663,6 +680,7 @@ def templates_list_ans_mode(c: Cardinal, offset: int, node_id: int, username: st
     :return: объект клавиатуры со списком шаблонов ответов.
     """
 
+    node_id = chat_ref(c.account, node_id)  # числовой ID чата или u<ID собеседника>
     kb = K()
     templates = c.telegram.answer_templates[offset: offset + MENU_CFG.TMPLT_BTNS_AMOUNT]
     extra_str = ":" + ":".join(str(i) for i in extra) if extra else ""

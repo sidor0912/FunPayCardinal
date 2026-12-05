@@ -1,6 +1,8 @@
 """
 В данном модуле описаны все кастомные исключения, используемые в пакете FunPayAPI.
 """
+from __future__ import annotations
+
 import requests
 from .. import types
 
@@ -62,6 +64,24 @@ class UnauthorizedError(RequestFailedError):
 
     def short_str(self):
         return "Не авторизирован (возможно, введен неверный golden_key?)."
+
+
+class AccountBlockedError(UnauthorizedError):
+    """
+    Исключение, которое возбуждается, если аккаунт заблокирован
+    (`banned: true` в ответе `/api/account/get` или перенаправление на `/account/blocked`).
+    """
+
+    def __init__(self, response, ban: dict | None = None):
+        super(AccountBlockedError, self).__init__(response)
+        self.ban: dict | None = ban
+        """Данные блокировки из `/api/account/get` (`expires_at`, `reason`, `comment`) или None, если неизвестны."""
+
+    def short_str(self):
+        if not self.ban:
+            return "Аккаунт заблокирован."
+        expires_at = self.ban.get("expires_at") or "навсегда"
+        return f"Аккаунт заблокирован (причина: {self.ban.get('reason')}, до: {expires_at})."
 
 
 class WithdrawError(RequestFailedError):
