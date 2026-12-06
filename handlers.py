@@ -630,20 +630,21 @@ def send_delivery_notification_handler(c: Cardinal, e: NewOrderEvent):
 
 def update_current_lots(c: Cardinal, e: NewOrderEvent):
     logger.info("Получаю информацию о лотах...")  # locale
-    attempts = 3
-    while attempts:
+    attempt = 0
+    while True:
         try:
             c.curr_profile = c.account.get_user(c.account.id)
             c.curr_profile_last_tag = e.runner_tag
             break
-        except:
+        except Exception as ex:
             logger.error("Произошла ошибка при получении информации о лотах.")  # locale
             logger.debug("TRACEBACK", exc_info=True)
-            attempts -= 1
-            time.sleep(2)
-    else:
-        logger.error("Не удалось получить информацию о лотах: превышено кол-во попыток.")  # locale
-        return
+            # повторяем только временные сбои: HTTP-адаптер их уже повторял - продолжаем его паузы
+            if attempt >= 2 or not exceptions.is_temporary_error(ex):
+                logger.error("Не удалось получить информацию о лотах.")  # locale
+                return
+            time.sleep(fp_utils.retry_delay_after_adapter(attempt))
+            attempt += 1
 
 
 def update_profile_lots(c: Cardinal, e: NewOrderEvent):
@@ -666,8 +667,8 @@ def update_lot_state(cardinal: Cardinal, lot: types.LotShortcut, task: int) -> b
 
     :return: результат выполнения.
     """
-    attempts = 3
-    while attempts:
+    attempt = 0
+    while True:
         try:
             lot_fields = cardinal.account.get_lot_fields(lot.id)
             if task == (1 if lot_fields.active else -1):
@@ -689,10 +690,12 @@ def update_lot_state(cardinal: Cardinal, lot: types.LotShortcut, task: int) -> b
                 return False
             logger.error(f"Произошла ошибка при изменении состояния лота $YELLOW{lot.description}$RESET.")  # locale
             logger.debug("TRACEBACK", exc_info=True)
-            attempts -= 1
-            time.sleep(2)
-    logger.error(
-        f"Не удалось изменить состояние лота $YELLOW{lot.description}$RESET: превышено кол-во попыток.")  # locale
+            # повторяем только временные сбои: отказ FunPay (например, ошибку сохранения лота) повторять бесполезно
+            if attempt >= 2 or not exceptions.is_temporary_error(e):
+                break
+            time.sleep(fp_utils.retry_delay_after_adapter(attempt))
+            attempt += 1
+    logger.error(f"Не удалось изменить состояние лота $YELLOW{lot.description}$RESET.")  # locale
     return False
 
 

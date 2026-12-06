@@ -26,6 +26,7 @@ import re
 
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from urllib.parse import urlparse
 from . import types
 from .common import exceptions, utils, enums
 
@@ -87,9 +88,18 @@ class Account:
     CATALOG_UPDATE_INTERVAL = 24 * 60 * 60
     """Как часто (в секундах) обновлять каталог игр и разделов через /api/catalog/get."""
     PAUSE_429_START = 5
-    """Первая общая пауза (в секундах) после ответа 429."""
+    """Первая пауза (в секундах) после ответа 429."""
     PAUSE_429_MAX = 300
-    """Максимальная общая пауза (в секундах) после ответа 429."""
+    """Максимальная пауза (в секундах) после ответа 429."""
+    MAX_429_RETRIES = 5
+    """Сколько раз :meth:`method` повторяет запрос после ответа 429, прежде чем вернуть этот ответ
+    (для адресов из :attr:`UNLIMITED_429_RETRIES_PATHS` - без ограничения)."""
+    MAX_429_WAIT = 60
+    """Сколько секунд суммарно один вызов :meth:`method` может ждать окончания пауз после 429. Если пауза
+    закончится позже, запрос не отправляется: возбуждается :class:`FunPayAPI.common.exceptions.RateLimitedError`
+    (для адресов из :attr:`UNLIMITED_429_RETRIES_PATHS` - без ограничения)."""
+    UNLIMITED_429_RETRIES_PATHS = ("runner",)
+    """Адреса (см. :meth:`_429_key`), запросы к которым после 429 повторяются без ограничения."""
     AFTER_429_SPREAD = 2
     """В пределах скольких секунд распределяются запросы потоков, ожидавших окончания паузы после 429."""
     BUYERS_VIEWING_CACHE_SIZE = 500
@@ -165,12 +175,10 @@ class Account:
         """Время последнего успешного обновления каталога игр и разделов."""
         self.__catalog_lock = threading.Lock()
         self.__429_lock = threading.Lock()
-        self.__429_pauses: int = 0
-        """Сколько общих пауз после 429 подряд уже было (0 - ограничений нет)."""
-        self.__429_until: float = 0
-        """Время (time.monotonic()), до которого запросы не отправляются (общая пауза для всех потоков)."""
-        self.__429_round_start: float = 0
-        """Время начала текущей паузы. 429 на запросы, отправленные раньше, относятся к той же волне."""
+        self.__429_states: dict[str, list[float]] = {}
+        """Паузы после 429 по адресам ({адрес: [сколько пауз подряд уже было, время (time.monotonic()), до которого
+        запросы к адресу не отправляются, время начала текущей паузы]}). 429 на запросы, отправленные до начала
+        текущей паузы, относятся к той же волне."""
         self.__buyers_viewing: OrderedDict[int, types.BuyerViewing] = OrderedDict()
         """Последние полученные данные "Покупатель смотрит" ({ID покупателя: данные}) - для передачи актуальных тегов."""
         self.__buyers_viewing_lock = threading.Lock()
@@ -290,28 +298,41 @@ class Account:
                   "timeout": self.requests_timeout,
                   "proxies": self.proxy or {},
                   "cookies": cookies}
-        i = 0
+        redirects = 0
+        retries_429 = 0
         response = None
-        while i < 10 or response.status_code == 429:
-            i += 1
-            if self.wait_on_429:
-                self.__wait_429_pause()
+        wait_deadline = time.monotonic() + self.MAX_429_WAIT  # для адресов с ограниченными повторами после 429
+        while redirects < 10:
+            key = self._429_key(link)
+            limited = key not in self.UNLIMITED_429_RETRIES_PATHS
+            if self.wait_on_429 and not self.__wait_429_pause(key, wait_deadline if limited else None):
+                # пауза для адреса закончится позже, чем этот вызов готов ждать: не отправляем запрос
+                state = self.__429_states.get(key)
+                raise exceptions.RateLimitedError(link, key, max(state[1] - time.monotonic(), 0) if state else 0)
             sent_at = time.monotonic()
             response = self.session.request(url=link, data=payload, allow_redirects=False, **kwargs)
             self.__update_cookies(response)
             if response.status_code == 429:
                 self.last_429_err_time = time.time()
+                new_round, wait = self.__register_429(key, sent_at)
                 if not self.wait_on_429:
                     break
-                new_round, wait = self.__register_429(sent_at)
+                if limited and (retries_429 >= self.MAX_429_RETRIES or time.monotonic() + wait > wait_deadline):
+                    logger.warning(f"Получен код $YELLOW429 (Too Many Requests)$RESET от FunPay "
+                                   f"($YELLOW{link}$RESET). Повторять не буду: запросы к $YELLOW{key}$RESET "
+                                   f"приостановлены на $YELLOW{wait:.1f}$RESET сек.")  # locale
+                    break
+                retries_429 += 1
                 if new_round:
                     logger.warning(f"Получен код $YELLOW429 (Too Many Requests)$RESET от FunPay "
-                                   f"($YELLOW{link}$RESET). Приостанавливаю запросы на $YELLOW{wait:.1f}$RESET сек.")
+                                   f"($YELLOW{link}$RESET). Приостанавливаю запросы к $YELLOW{key}$RESET "
+                                   f"на $YELLOW{wait:.1f}$RESET сек.")  # locale
                 else:
                     logger.debug(f"Получен код 429 от FunPay ({link}) на запрос, отправленный до начала текущей "
                                  f"паузы. Жду ее окончания ({wait:.1f} сек.).")
                 continue  # пауза выдерживается в self.__wait_429_pause() перед повтором
-            self.__register_not_429(sent_at)
+            self.__register_not_429(key, sent_at)
+            redirects += 1
             if not (300 <= response.status_code < 400) or 'Location' not in response.headers:
                 break
             link = response.headers['Location']
@@ -332,14 +353,15 @@ class Account:
             raise exceptions.RequestFailedError(response)
         return response
 
-    def get(self, update_phpsessid: bool = False) -> Account:
+    def get(self, load_catalog: bool = True) -> Account:
         """
         Получает / обновляет данные об аккаунте через `GET /api/account/get`.
         При первом вызове (и далее не чаще раза в сутки) также загружает каталог игр и разделов
         через `GET /api/catalog/get`.
 
-        :param update_phpsessid: оставлен для совместимости. PHPSESSID обновляется из каждого ответа FunPay.
-        :type update_phpsessid: :obj:`bool`, опционально
+        :param load_catalog: загружать / обновлять ли каталог игр и разделов. False - например, для проверки
+            golden_key временным аккаунтом, каталог которого не нужен.
+        :type load_catalog: :obj:`bool`, опционально
 
         :raises: :class:`FunPayAPI.common.exceptions.UnauthorizedError`, если golden_key недействителен.
         :raises: :class:`FunPayAPI.common.exceptions.AccountBlockedError`, если аккаунт заблокирован.
@@ -365,32 +387,52 @@ class Account:
         if self.banned:
             self.__raise_auth_error(exceptions.AccountBlockedError(response, self.ban))
 
-        if not self.is_initiated:
-            self.__update_catalog()
-            self.locale = self.__default_locale
-        else:
+        if load_catalog:
             try:
                 self.__update_catalog()
             except Exception:
+                if not self.is_initiated:
+                    raise  # без каталога первый запуск не считается успешным
                 logger.warning("Не удалось обновить каталог игр и разделов. Повторю при следующем обновлении данных "
                                "аккаунта.")  # locale
                 logger.debug("TRACEBACK", exc_info=True)
+        if not self.is_initiated:
+            self.locale = self.__default_locale
 
         self.last_update = int(time.time())
         self.__initiated = True
         return self
 
-    def __wait_429_pause(self) -> None:
+    @staticmethod
+    def _429_key(link: str) -> str:
         """
-        Ждет окончания общей паузы после 429 (если она есть). Пауза может быть продлена, пока поток ждет,
-        поэтому проверка повторяется. Случайная добавка разносит запросы ожидавших потоков во времени.
+        Адрес запроса для учета пауз после 429: путь без языкового префикса и параметров, ID в пути заменены на `*`.
+        ID - часть пути с цифрами (ID лотов, пользователей) или без строчных букв (ID заказов бывают и без цифр:
+        `ABCDEFGH`). Например, `https://funpay.com/en/orders/ABCDEFGH/` -> `orders/*`.
         """
-        while (delay := self.__429_until - time.monotonic()) > 0:
-            time.sleep(delay + random.uniform(0, self.AFTER_429_SPREAD))
+        parts = [i for i in urlparse(link).path.split("/") if i]
+        if parts and parts[0] in ("en", "uk"):
+            parts = parts[1:]
+        return "/".join("*" if any(c.isdigit() for c in i) or not any(c.islower() for c in i) else i
+                        for i in parts)
 
-    def __register_429(self, sent_at: float) -> tuple[bool, float]:
+    def __wait_429_pause(self, key: str, deadline: float | None) -> bool:
         """
-        Учитывает ответ 429 на запрос, отправленный в момент sent_at.
+        Ждет окончания паузы после 429 для адреса key (если она есть). Пауза может быть продлена, пока поток ждет,
+        поэтому проверка повторяется. Случайная добавка разносит запросы ожидавших потоков во времени.
+
+        :param deadline: время (time.monotonic()), дольше которого не ждать; None - без ограничения.
+        :return: False, если пауза заканчивается позже deadline (тогда не ждет), иначе True.
+        """
+        while (state := self.__429_states.get(key)) and (delay := state[1] - time.monotonic()) > 0:
+            if deadline is not None and state[1] > deadline:
+                return False
+            time.sleep(delay + random.uniform(0, self.AFTER_429_SPREAD))
+        return True
+
+    def __register_429(self, key: str, sent_at: float) -> tuple[bool, float]:
+        """
+        Учитывает ответ 429 на запрос к адресу key, отправленный в момент sent_at.
 
         Если запрос отправлен после начала текущей паузы (т.е. повтор после ожидания снова получил 429),
         начинается новая, вдвое более длинная пауза (:attr:`PAUSE_429_START` -> ... -> :attr:`PAUSE_429_MAX`).
@@ -401,25 +443,25 @@ class Account:
         """
         with self.__429_lock:
             now = time.monotonic()
-            new_round = sent_at >= self.__429_round_start
+            state = self.__429_states.setdefault(key, [0, 0, 0])
+            new_round = sent_at >= state[2]
             if new_round:
-                self.__429_until = now + utils.backoff_delay(self.__429_pauses, self.PAUSE_429_START,
-                                                             self.PAUSE_429_MAX)
-                self.__429_pauses += 1
-                self.__429_round_start = now
-            return new_round, max(self.__429_until - now, 0)
+                state[1] = now + utils.backoff_delay(int(state[0]), self.PAUSE_429_START, self.PAUSE_429_MAX)
+                state[0] += 1
+                state[2] = now
+            return new_round, max(state[1] - now, 0)
 
-    def __register_not_429(self, sent_at: float) -> None:
+    def __register_not_429(self, key: str, sent_at: float) -> None:
         """
-        Снимает паузу после ответа без 429 на запрос, отправленный после начала текущей паузы
+        Снимает паузу для адреса key после ответа без 429 на запрос, отправленный после начала текущей паузы
         (ограничение снято - остальным потокам ждать больше не нужно).
         """
-        if not self.__429_pauses:
+        if key not in self.__429_states:
             return
         with self.__429_lock:
-            if sent_at >= self.__429_round_start:
-                self.__429_pauses = 0
-                self.__429_until = 0
+            state = self.__429_states.get(key)
+            if state and sent_at >= state[2]:
+                del self.__429_states[key]
 
     def __raise_auth_error(self, error: exceptions.UnauthorizedError):
         """

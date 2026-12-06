@@ -8,6 +8,8 @@ import re
 from typing import TYPE_CHECKING
 
 from FunPayAPI import Account
+from FunPayAPI.common import exceptions as fp_exceptions, utils as fp_utils
+from FunPayAPI.common.enums import OrderStatuses
 from tg_bot.utils import NotificationTypes
 
 if TYPE_CHECKING:
@@ -359,7 +361,7 @@ class TGBot:
         new_account = Account(golden_key, self.cardinal.account.user_agent, proxy=self.cardinal.account.proxy,
                               locale=self.cardinal.account.locale, client_name=self.cardinal.account.client_name)
         try:
-            new_account.get()
+            new_account.get(load_catalog=False)  # для проверки ключа каталог не нужен
         except:
             logger.warning("Произошла ошибка")  # locale
             logger.debug("TRACEBACK", exc_info=True)
@@ -721,13 +723,14 @@ class TGBot:
         node_id, username = data["node_id"], data["username"]
         self.clear_state(message.chat.id, message.from_user.id, True)
         response_text = message.text.strip()
-        result = self.cardinal.send_message(utils.resolve_chat_ref(self.cardinal.account, node_id), response_text, username, watermark=False)
+        chat = utils.resolve_chat_ref(self.cardinal.account, node_id)  # для отправки и ссылки на чат
+        result = self.cardinal.send_message(chat, response_text, username, watermark=False)
         if result:
-            self.bot.reply_to(message, _("msg_sent", node_id, username),
+            self.bot.reply_to(message, _("msg_sent", chat, username),
                               reply_markup=kb.reply(node_id, username, again=True, extend=True,
                                                     account=self.cardinal.account))
         else:
-            self.bot.reply_to(message, _("msg_sending_error", node_id, username),
+            self.bot.reply_to(message, _("msg_sending_error", chat, username),
                               reply_markup=kb.reply(node_id, username, again=True, extend=True,
                                                     account=self.cardinal.account))
 
@@ -893,21 +896,39 @@ class TGBot:
         split = c.data.split(":")
         order_id, node_id, username = split[1], split[2], split[3]
         new_msg = None
-        attempts = 3
-        while attempts:
+        refunded = False
+        attempt = 0
+        while True:
             try:
                 self.cardinal.account.refund(order_id)
+                refunded = True
                 break
-            except:
+            except Exception as e:
+                logger.debug("TRACEBACK", exc_info=True)
+                if attempt and isinstance(e, fp_exceptions.RefundError):
+                    # прошлая попытка завершилась сбоем, но могла пройти - тогда FunPay откажет в повторном возврате
+                    try:
+                        refunded = self.cardinal.account.get_order(order_id).status == OrderStatuses.REFUNDED
+                    except:
+                        logger.debug("TRACEBACK", exc_info=True)
+                    if refunded:
+                        break
+                # повторяем только временные сбои: отказ FunPay в возврате повторять бесполезно
+                if attempt >= 2 or not fp_exceptions.is_temporary_error(e):
+                    break
+                attempts_left = 2 - attempt
                 if not new_msg:
-                    new_msg = self.bot.send_message(c.message.chat.id, _("refund_attempt", order_id, attempts))
+                    new_msg = self.bot.send_message(c.message.chat.id, _("refund_attempt", order_id, attempts_left))
                 else:
-                    self.bot.edit_message_text(_("refund_attempt", order_id, attempts), new_msg.chat.id, new_msg.id)
-                attempts -= 1
-                time.sleep(1)
-
-        else:
-            self.bot.edit_message_text(_("refund_error", order_id), new_msg.chat.id, new_msg.id)
+                    self.bot.edit_message_text(_("refund_attempt", order_id, attempts_left), new_msg.chat.id,
+                                               new_msg.id)
+                time.sleep(fp_utils.retry_delay_after_adapter(attempt))
+                attempt += 1
+        if not refunded:
+            if new_msg:
+                self.bot.edit_message_text(_("refund_error", order_id), new_msg.chat.id, new_msg.id)
+            else:
+                self.bot.send_message(c.message.chat.id, _("refund_error", order_id))
 
             keyboard = kb.new_order(order_id, username, node_id)
             self.bot.edit_message_reply_markup(c.message.chat.id, c.message.id, reply_markup=keyboard)

@@ -59,6 +59,8 @@ class Runner:
     """Пауза (в секундах) после :attr:`ERRORS_BEFORE_BACKOFF` ошибок подряд, далее удваивается."""
     ERROR_BACKOFF_MAX = 300
     """Максимальная пауза (в секундах) при ошибках подряд."""
+    ACTIVITY_EVENTS = (NewMessageEvent, LastChatMessageChangedEvent, NewOrderEvent, OrderStatusChangedEvent)
+    """События, которые считаются активностью и сбрасывают таймер простоя (см. :attr:`IDLE_TIMEOUT`)."""
 
     def __init__(self, account: Account, disable_message_requests: bool = False,
                  disabled_order_requests: bool = False):
@@ -127,6 +129,8 @@ class Runner:
         self.__abandoned_results: set[str] = set()
         """uuid4 запросов, результат которых не дождались (см. :meth:`get_result`): его не нужно сохранять."""
         self.__results_lock = threading.Lock()
+        self.__loop_thread: threading.Thread | None = None
+        """Поток, в котором работает :meth:`loop` (None - еще не запущен)."""
         self.account: Account = account
         """Экземпляр аккаунта, к которому привязан Runner."""
 
@@ -204,8 +208,11 @@ class Runner:
         id_ = self.__add_payload(payload)
         while id_ in self.payload_queue:
             time.sleep(0.1)
-        for i in range(300):
-            if id_ in self.runner_results:
+        # запрос уже отправляется: ждем его завершения (в т.ч. паузы после 429) без ограничения по времени, иначе
+        # вызывающий код может повторить запрос, пока исходный еще выполняется. Перестаем ждать, только если
+        # рабочий поток (loop) завершился и результата уже не будет.
+        while id_ not in self.runner_results:
+            if self.__loop_thread is not None and not self.__loop_thread.is_alive():
                 break
             time.sleep(0.1)
         with self.__results_lock:
@@ -273,6 +280,7 @@ class Runner:
         :return: обновленный словарь данных запроса с добавленными объектами.
         :rtype: dict
         """
+        return request_data
 
         if not self.__first_request:
             if (len(request_data["objects"]) < self.runner_len and not self.__orders_counters
@@ -305,6 +313,7 @@ class Runner:
         if self.__is_running:
             return
         self.__is_running = True
+        self.__loop_thread = threading.current_thread()
 
         while True:
             try:
@@ -622,22 +631,25 @@ class Runner:
         if tags is None:
             tags = {}
         if chats is None:
-            attempts = 3
-            while attempts:
-                attempts -= 1
+            attempt = 0
+            while True:
                 try:
                     tags.clear()
                     chats = self.account.get_chats_histories(chats_data, include_runner_context=True, tags=tags)
                     break
-                except exceptions.RequestFailedError as e:
-                    logger.error(e)
-                except:
-                    logger.error(f"Не удалось получить истории чатов {list(chats_data.keys())}.")
+                except Exception as e:
+                    if isinstance(e, exceptions.RequestFailedError):
+                        logger.error(e)
+                    else:
+                        logger.error(f"Не удалось получить истории чатов {list(chats_data.keys())}.")
                     logger.debug("TRACEBACK", exc_info=True)
-                time.sleep(1)
-            else:
-                logger.error(f"Не удалось получить истории чатов {list(chats_data.keys())}: превышено кол-во попыток.")
-                return {}
+                    # повторяем только временные сбои; паузы короткие (~5, ~10 сек.): это поток событий,
+                    # а POST к runner/ после тайм-аута HTTP-адаптер не повторял
+                    if attempt >= 2 or not exceptions.is_temporary_error(e):
+                        logger.error(f"Не удалось получить истории чатов {list(chats_data.keys())}.")
+                        return {}
+                    time.sleep(utils.backoff_delay(attempt, 5, 300))
+                    attempt += 1
 
         # теги сохраняем из ответа, даже если новых сообщений нет (FunPay может сменить тег без изменения данных)
         for cid, tag in tags.items():
@@ -708,21 +720,23 @@ class Runner:
         if not self.make_order_requests:
             return events
 
-        attempts = 3
-        while attempts:
-            attempts -= 1
+        attempt = 0
+        while True:
             try:
                 orders_list = self.account.get_sales()[1]  # todo добавить возможность реакции на подтверждение очень старых заказов
                 break
-            except exceptions.RequestFailedError as e:
-                logger.error(e)
-            except:
-                logger.error("Не удалось обновить список заказов.")
+            except Exception as e:
+                if isinstance(e, exceptions.RequestFailedError):
+                    logger.error(e)
+                else:
+                    logger.error("Не удалось обновить список заказов.")
                 logger.debug("TRACEBACK", exc_info=True)
-            time.sleep(1)
-        else:
-            logger.error("Не удалось обновить список продаж: превышено кол-во попыток.")
-            return events
+                # повторяем только временные сбои; паузы короткие (~5, ~10 сек.): это поток событий
+                if attempt >= 2 or not exceptions.is_temporary_error(e):
+                    logger.error("Не удалось обновить список продаж.")
+                    return events
+                time.sleep(utils.backoff_delay(attempt, 5, 300))
+                attempt += 1
 
         if self.saved_orders is not None and len(self.saved_orders) > len(orders_list) or len(orders_list) > 100:
             logger.error(f"Что-то пошло не так при получении списка заказов.")
@@ -834,7 +848,8 @@ class Runner:
                     consecutive_errors += 1
                 else:
                     consecutive_errors = 0
-                if events:
+                if any(isinstance(e, self.ACTIVITY_EVENTS) for e in events):
+                    # таймер простоя сбрасывают только реальные изменения, а не служебные события
                     last_event_time = time.time()
                 if is_request_made and not events:
                     # если сделали запрос и не получили эвентов, то сохраненные чаты нам больше не понадобятся

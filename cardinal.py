@@ -520,6 +520,10 @@ class Cardinal(object):
                 if isinstance(e, FunPayAPI.exceptions.RequestFailedError) and e.status_code in (503, 403, 429):
                     logger.warning(_("crd_raise_status_code_err", e.status_code, subcat.category.name,
                                      cardinal_tools.time_to_str(wait_time)))
+                elif isinstance(e, FunPayAPI.exceptions.RateLimitedError):
+                    # запрос не отправлен: поднятие приостановлено после 429
+                    logger.warning(_("crd_raise_status_code_err", 429, subcat.category.name,
+                                     cardinal_tools.time_to_str(wait_time)))
                 else:
                     logger.error(_("crd_raise_unexpected_err", subcat.category.name,
                                    cardinal_tools.time_to_str(wait_time)))
@@ -556,15 +560,20 @@ class Cardinal(object):
                     obj._order_attempt_error = True
                     return
                 order_id = order_id[0][1:]
-        for i in range(2, -1, -1):
+        attempt = 0
+        while True:
             try:
                 obj._order = self.account.get_order(order_id)
                 logger.info(f"Получил информацию о заказе {obj._order}")  # locale
                 return obj._order
-            except:
-                logger.warning(f"Произошла ошибка при получении заказа #{order_id}. Осталось {i} попыток.")  # locale
+            except Exception as e:
+                logger.warning(f"Произошла ошибка при получении заказа #{order_id}.")  # locale
                 logger.debug("TRACEBACK", exc_info=True)
-                time.sleep(1)
+                # повторяем только временные сбои: HTTP-адаптер их уже повторял - продолжаем его паузы
+                if attempt >= 2 or not FunPayAPI.exceptions.is_temporary_error(e):
+                    break
+                time.sleep(fp_utils.retry_delay_after_adapter(attempt))
+                attempt += 1
         obj._order_attempt_error = True
 
     @staticmethod
@@ -661,6 +670,11 @@ class Cardinal(object):
                     elif isinstance(entity, float):
                         time.sleep(entity)
                     break
+                except FunPayAPI.exceptions.MessageNotDeliveredError as ex:
+                    # отказ самого FunPay (например, слишком частые сообщения): повтор получит тот же ответ
+                    logger.error(ex.short_str())
+                    logger.debug("TRACEBACK", exc_info=True)
+                    return []
                 except Exception as ex:
                     logger.warning(_("crd_msg_send_err", chat_id))
                     logger.debug("TRACEBACK", exc_info=True)
@@ -734,7 +748,7 @@ class Cardinal(object):
         error_attempt = 0
         while attempts > 0:
             try:
-                self.account.get(update_phpsessid=True)
+                self.account.get()
                 logger.info(_("crd_session_updated"))
                 self.resume_account_activity()
                 return True
@@ -815,7 +829,8 @@ class Cardinal(object):
             # Просыпаемся по таймеру, после смены golden_key или при ошибке авторизации в другом потоке.
             self.__account_check_wakeup.wait(sleep_time)
             self.__account_check_wakeup.clear()
-            result = self.update_session()
+            # одна попытка: при неудаче цикл сам повторит проверку с растущей паузой
+            result = self.update_session(attempts=1)
             # Ошибки авторизации, возникшие во время самой проверки, не должны будить цикл повторно.
             self.__account_check_wakeup.clear()
             if result:

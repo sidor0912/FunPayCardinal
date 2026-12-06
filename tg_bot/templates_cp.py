@@ -144,14 +144,15 @@ def init_templates_cp(cardinal: Cardinal, *args):
             return
 
         text = tg.answer_templates[template_index].replace("$username", safe_text(username))
-        result = cardinal.send_message(utils.resolve_chat_ref(cardinal.account, node_id), text, username, watermark=False)
+        chat = utils.resolve_chat_ref(cardinal.account, node_id)  # для отправки и ссылки на чат
+        result = cardinal.send_message(chat, text, username, watermark=False)
 
         if prev_page == 3:
             bot.answer_callback_query(c.id, _("msg_sent_short") if result else _("msg_sending_error_short"))
             return
         else:
-            msg_text = _("tmplt_msg_sent", node_id, username, utils.escape(text)) if result else \
-                _("msg_sending_error", node_id, username)
+            msg_text = _("tmplt_msg_sent", chat, username, utils.escape(text)) if result else \
+                _("msg_sending_error", chat, username)
             bot.send_message(c.message.chat.id, msg_text,
                              reply_markup=keyboards.reply(node_id, username, again=True, extend=True,
                                                           account=cardinal.account),

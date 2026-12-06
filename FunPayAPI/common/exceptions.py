@@ -53,6 +53,27 @@ class RequestFailedError(Exception):
         return msg
 
 
+class RateLimitedError(Exception):
+    """
+    Исключение, которое возбуждается, если запрос не был отправлен: после ответа 429 запросы к этому адресу
+    приостановлены дольше, чем :meth:`FunPayAPI.account.Account.method` готов ждать
+    (см. :attr:`FunPayAPI.account.Account.MAX_429_WAIT`).
+    """
+    def __init__(self, url: str, key: str, wait: float):
+        self.url: str = url
+        """Адрес запроса, который не был отправлен."""
+        self.key: str = key
+        """Адрес, для которого действует пауза (см. :meth:`FunPayAPI.account.Account._429_key`)."""
+        self.wait: float = wait
+        """Сколько секунд осталось до окончания паузы."""
+
+    def short_str(self):
+        return f"Запросы к {self.key} приостановлены после ответа 429 еще на {self.wait:.0f} сек. "                f"Запрос {self.url} не отправлен."
+
+    def __str__(self):
+        return self.short_str()
+
+
 class UnauthorizedError(RequestFailedError):
     """
     Исключение, которое возбуждается, если не удалось найти идентифицирующий аккаунт элемент и / или произошло другое
@@ -215,3 +236,18 @@ class RefundError(RequestFailedError):
     def short_str(self):
         return f"Не удалось вернуть средства по заказу {self.order_id}" \
                f"{f': {self.error_message}' if self.error_message else '.'}"
+
+
+def is_temporary_error(error: BaseException) -> bool:
+    """
+    Является ли ошибка временным сбоем, после которого запрос имеет смысл повторить:
+    ошибка сети / тайм-аут, ответ 5xx (в т.ч. после исчерпания повторов HTTP-адаптера).
+
+    Отказы самого FunPay (ошибка авторизации, ошибка сохранения лота, отказ в возврате, ответ 4xx и т.д.)
+    временными не считаются: повтор получит тот же ответ. 429 тоже: его уже повторял
+    :meth:`FunPayAPI.account.Account.method`, а повтор поверх этого только продлит ограничение.
+    """
+    if isinstance(error, RequestFailedError):
+        return type(error) is RequestFailedError and error.status_code >= 500
+    return isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+                              requests.exceptions.RetryError, TimeoutError, ConnectionError))

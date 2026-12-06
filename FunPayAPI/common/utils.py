@@ -111,6 +111,17 @@ def backoff_delay(attempt: int, start: float, maximum: float) -> float:
     return min(start * 2 ** min(attempt, 32), maximum) * random.uniform(0.8, 1.2)
 
 
+def retry_delay_after_adapter(attempt: int) -> float:
+    """
+    Пауза перед повторной попыткой запроса, который HTTP-адаптер уже повторял (паузы 5 и 10 сек.):
+    продолжает его ряд - примерно 20, 40, 80... сек. (не более 5 мин.).
+
+    :param attempt: номер повторной попытки, начиная с 0.
+    :return: пауза в секундах.
+    """
+    return backoff_delay(attempt + 2, 5, 300)
+
+
 def parse_wait_time(response: str) -> int:
     """
     Парсит ответ FunPay на запрос о поднятии лотов.
