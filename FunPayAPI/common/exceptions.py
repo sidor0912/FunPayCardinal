@@ -1,6 +1,8 @@
 """
 В данном модуле описаны все кастомные исключения, используемые в пакете FunPayAPI.
 """
+from __future__ import annotations
+
 import requests
 from .. import types
 
@@ -51,6 +53,27 @@ class RequestFailedError(Exception):
         return msg
 
 
+class RateLimitedError(Exception):
+    """
+    Исключение, которое возбуждается, если запрос не был отправлен: после ответа 429 запросы к этому адресу
+    приостановлены дольше, чем :meth:`FunPayAPI.account.Account.method` готов ждать
+    (см. :attr:`FunPayAPI.account.Account.MAX_429_WAIT`).
+    """
+    def __init__(self, url: str, key: str, wait: float):
+        self.url: str = url
+        """Адрес запроса, который не был отправлен."""
+        self.key: str = key
+        """Адрес, для которого действует пауза (см. :meth:`FunPayAPI.account.Account._429_key`)."""
+        self.wait: float = wait
+        """Сколько секунд осталось до окончания паузы."""
+
+    def short_str(self):
+        return f"Запросы к {self.key} приостановлены после ответа 429 еще на {self.wait:.0f} сек. "                f"Запрос {self.url} не отправлен."
+
+    def __str__(self):
+        return self.short_str()
+
+
 class UnauthorizedError(RequestFailedError):
     """
     Исключение, которое возбуждается, если не удалось найти идентифицирующий аккаунт элемент и / или произошло другое
@@ -62,6 +85,24 @@ class UnauthorizedError(RequestFailedError):
 
     def short_str(self):
         return "Не авторизирован (возможно, введен неверный golden_key?)."
+
+
+class AccountBlockedError(UnauthorizedError):
+    """
+    Исключение, которое возбуждается, если аккаунт заблокирован
+    (`banned: true` в ответе `/api/account/get` или перенаправление на `/account/blocked`).
+    """
+
+    def __init__(self, response, ban: dict | None = None):
+        super(AccountBlockedError, self).__init__(response)
+        self.ban: dict | None = ban
+        """Данные блокировки из `/api/account/get` (`expires_at`, `reason`, `comment`) или None, если неизвестны."""
+
+    def short_str(self):
+        if not self.ban:
+            return "Аккаунт заблокирован."
+        expires_at = self.ban.get("expires_at") or "навсегда"
+        return f"Аккаунт заблокирован (причина: {self.ban.get('reason')}, до: {expires_at})."
 
 
 class WithdrawError(RequestFailedError):
@@ -195,3 +236,18 @@ class RefundError(RequestFailedError):
     def short_str(self):
         return f"Не удалось вернуть средства по заказу {self.order_id}" \
                f"{f': {self.error_message}' if self.error_message else '.'}"
+
+
+def is_temporary_error(error: BaseException) -> bool:
+    """
+    Является ли ошибка временным сбоем, после которого запрос имеет смысл повторить:
+    ошибка сети / тайм-аут, ответ 5xx (в т.ч. после исчерпания повторов HTTP-адаптера).
+
+    Отказы самого FunPay (ошибка авторизации, ошибка сохранения лота, отказ в возврате, ответ 4xx и т.д.)
+    временными не считаются: повтор получит тот же ответ. 429 тоже: его уже повторял
+    :meth:`FunPayAPI.account.Account.method`, а повтор поверх этого только продлит ограничение.
+    """
+    if isinstance(error, RequestFailedError):
+        return type(error) is RequestFailedError and error.status_code >= 500
+    return isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+                              requests.exceptions.RetryError, TimeoutError, ConnectionError))

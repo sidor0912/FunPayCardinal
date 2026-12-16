@@ -143,6 +143,7 @@ pl_unpin = "Unpin"
 pl_commands = "⌨️ Commands"
 pl_settings = "⚙️ Settings"
 pl_buy = "💸 Buy plugin"
+pl_shop = "🛍 Plugins catalog"
 
 # Configs
 cfg_download_main = "⤵️ Download main config"
@@ -220,7 +221,7 @@ fpc_init = """✅ <b><u>FunPay Cardinal initialized!</u></b>\n
 ℹ️ <b><i>Version:</i></b> <code>{}</code>
 👑 <b><i>Account:</i></b>  <code>{}</code> | <code>{}</code>
 💰 <b><i>Balance:</i></b> <code>{}₽, {}$, {}€</code>
-📊 <b><i>Active orders:</i></b>  <code>{}</code>
+🤝 <b><i>Deals balance:</i></b> <code>{}₽</code>
 
 💬 <b><i>Telegram chat:</i></b> @funpay_cardinal
 🔄 <b><i>Updates:</i></b> @fpc_updates
@@ -354,6 +355,15 @@ refund_complete = "✅ The #{} order has been refunded."
 
 updating_profile = "Updating account statistics (this may take some time)..."
 profile_updating_error = "❌ Failed to update account statistics."
+profile_text = """Account statistics <b><i>{}</i></b>
+
+<b>ID:</b> <code>{}</code>
+<b>Balance:</b>
+{}
+<i>Updated:</i>  <code>{}</code>"""
+profile_balance = "    <b>{}:</b> <code>{}{}</code>"
+profile_available = ", available for withdrawal <code>{}{}</code>"
+profile_deals = "<b>Deals balance:</b> <code>{}₽</code>"
 
 act_change_golden_key = "Enter golden_key"
 cookie_changed = "✅ golden_key successfully changed{}.\n"
@@ -619,8 +629,8 @@ crd_profile_get_too_many_attempts_err = "An error occurred while getting data ab
 crd_profile_updated = "Updated the information about profile lots $YELLOW({})$RESET and categories $YELLOW({})$RESET."
 crd_tg_profile_updated = "Updated the information about profile lots $YELLOW({})$RESET and categories $YELLOW({})$RESET (Telegram Control Panel)."
 crd_raise_time_err = "The $CYAN\"{}\"$RESET category lots could not be raised. FunPay says: \"{}\". Next attempt in {}."
-crd_raise_unexpected_err = "An unexpected error occurred while trying to raise $CYAN\"{}\"$RESET catgory lots. Pause for 10 seconds."
-crd_raise_status_code_err = "Error {} when raising lots of the $CYAN\"{}\"$RESET category. Pause for 1 minute..."
+crd_raise_unexpected_err = "An unexpected error occurred while trying to raise $CYAN\"{}\"$RESET category lots. Next attempt in {}."
+crd_raise_status_code_err = "Error {} when raising lots of the $CYAN\"{}\"$RESET category. Next attempt in {}."
 crd_lots_raised = "All lots in the $CYAN\"{}\"$RESET category are raised!"
 crd_raise_wait_3600 = "Next attempt in {}."
 crd_msg_send_err = "An error occurred when sending a message to chat $YELLOW{}$RESET."
@@ -634,6 +644,19 @@ crd_session_updated = "Session updated."
 crd_raise_loop_started = "$CYANThe auto-raise loop is running (this does not mean that auto-raise are enabled)."
 crd_raise_loop_not_started = "$CYANThe auto-raise loop was not started because there are no lots detected on the account."
 crd_session_loop_started = "$CYANThe session refresh loop is running."
+crd_auth_paused = "Account activity is paused: {} Event polling and lots raising are stopped."
+crd_auth_resumed = "$CYANAuthorization restored, account activity resumed."
+crd_auth_resumed_tg = "✅ <b>Account activity resumed.</b>"
+crd_reason_unauthorized = "authorization failed (invalid golden_key?)."
+crd_reason_blocked = "the account is blocked (reason: {}, until: {})."
+crd_reason_blocked_unknown = "the account is blocked."
+crd_ban_forever = "forever"
+crd_auth_paused_tg = """⛔ <b>FunPay Cardinal has paused account activity</b>
+
+Reason: {}
+
+Event polling and lots raising are stopped. The account is rechecked with a growing pause (up to 20 minutes).
+If your golden_key has changed, enter the new one with /golden_key and work will resume immediately."""
 crd_no_plugins_folder = "The plugins folder is not detected."
 crd_no_plugins = "No plugins detected."
 crd_plugin_load_err = "Failed to load plugin {}."

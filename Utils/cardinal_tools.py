@@ -14,6 +14,8 @@ import FunPayAPI.types
 from datetime import datetime
 import Utils.exceptions
 import itertools
+import tempfile
+import zlib
 import threading
 import psutil
 import json
@@ -48,6 +50,80 @@ def get_products_file_lock(path: str) -> threading.Lock:
         if normalized not in _products_file_locks:
             _products_file_locks[normalized] = threading.Lock()
         return _products_file_locks[normalized]
+
+
+PRODUCTS_DIR = "storage/products"
+"""Папка с товарными файлами."""
+UNSAFE_FILE_NAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+"""Символы, недопустимые в имени загружаемого файла (разделители пути, спецсимволы Windows, управляющие)."""
+
+
+def is_safe_file_name(file_name: str | None) -> bool:
+    """
+    Проверяет, что имя файла (например, из Telegram) - просто имя, без пути и спецсимволов,
+    и его можно безопасно подставить в путь storage/products/<имя> или plugins/<имя>.
+    """
+    return bool(file_name) and not file_name.startswith(".") and not file_name.endswith((" ", ".")) \
+        and not UNSAFE_FILE_NAME_RE.search(file_name) and os.path.basename(file_name) == file_name
+
+
+def products_files() -> list[str]:
+    """
+    Товарные файлы (.txt) из storage/products в постоянном (алфавитном) порядке.
+    Индексы в этом списке используются в кнопках Telegram ПУ - везде брать список только отсюда.
+    """
+    if not os.path.isdir(PRODUCTS_DIR):
+        return []
+    return sorted(i for i in os.listdir(PRODUCTS_DIR)
+                  if i.endswith(".txt") and os.path.isfile(os.path.join(PRODUCTS_DIR, i)))
+
+
+def products_file_tag(file_name: str) -> str:
+    """
+    Короткая метка имени товарного файла для callback_data: по ней кнопка проверяет, что индекс
+    все еще указывает на тот же файл (список файлов мог измениться после отправки кнопки).
+    """
+    return format(zlib.crc32(file_name.encode("utf-8")), "08x")[:6]
+
+
+def find_products_file(index: int, tag: str | None) -> tuple[int, str] | None:
+    """
+    Находит товарный файл по индексу и метке из кнопки.
+
+    :param index: индекс файла в :func:`products_files` на момент создания кнопки.
+    :param tag: метка из :func:`products_file_tag`. Кнопки без метки (созданные до обновления) не принимаются:
+        по одному индексу нельзя убедиться, что это тот же файл.
+
+    :return: (актуальный индекс, имя файла) или None, если файл не найден.
+    """
+    if not tag:
+        return None
+    files = products_files()
+    if 0 <= index < len(files) and products_file_tag(files[index]) == tag:
+        return index, files[index]
+    matches = [(i, name) for i, name in enumerate(files) if products_file_tag(name) == tag]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _write_products_file(path: str, text: str) -> None:
+    """
+    Атомарно перезаписывает товарный файл: пишет во временный файл рядом и подменяет им исходный,
+    чтобы при падении / перезапуске во время записи файл не остался обрезанным или пустым.
+    Вызывать под :func:`get_products_file_lock`.
+    """
+    fd, tmp_path = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def count_products(path: str) -> int:
@@ -314,7 +390,6 @@ def create_greeting_text(cardinal: Cardinal):
         f"* {greetings}, $CYAN{account.username}.",
         f"* Ваш ID: $YELLOW{account.id}.",
         f"* Ваш текущий баланс: $CYAN{balance.total_rub} RUB $RESET| $MAGENTA{balance.total_usd} USD $RESET| $YELLOW{balance.total_eur} EUR",
-        f"* Текущие незавершенные сделки: $YELLOW{account.active_sales}.",
         f"* Удачной торговли!"
     ]
 
@@ -402,8 +477,7 @@ def get_products(path: str, amount: int = 1) -> list[list[str] | int] | None:
         save_products = products[amount:]
         amount = len(save_products)
 
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(save_products))
+        _write_products_file(path, "\n".join(save_products))
 
         return [got_products, amount]
 
@@ -423,8 +497,7 @@ def add_products(path: str, products: list[str], at_zero_position=False):
         else:
             with open(path, "r", encoding="utf-8") as f:
                 text = f.read()
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("\n".join(products) + "\n" + text)
+            _write_products_file(path, "\n".join(products) + "\n" + text)
 
 
 def safe_text(text: str):

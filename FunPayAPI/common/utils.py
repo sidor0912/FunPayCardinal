@@ -60,6 +60,34 @@ CURRENCY_MAP = {
 }
 
 
+def interlocutor_id_from_node_name(node_name: str | None, account_id: int | None) -> int | None:
+    """
+    Достает ID собеседника из буквенного ID личного чата (users-X-Y), исключая ID текущего аккаунта.
+
+    :param node_name: буквенный ID чата (например, users-123-456).
+    :param account_id: ID текущего аккаунта.
+
+    :return: ID собеседника или None, если формат не тот или ID аккаунта в имени нет.
+    """
+    try:
+        match = re.fullmatch(r"users-(\d+)-(\d+)", node_name or "")
+        if not match or account_id is None:
+            return None
+        ids = [int(match.group(1)), int(match.group(2))]
+        ids.remove(int(account_id))
+        return ids[0]
+    except (ValueError, TypeError):
+        return None
+
+
+def node_name_from_ids(user_id_1: int | str, user_id_2: int | str) -> str:
+    """
+    Буквенный ID личного чата двух пользователей (users-X-Y, ID по возрастанию).
+    Обратная операция - :func:`interlocutor_id_from_node_name`.
+    """
+    return "users-{}-{}".format(*sorted((int(user_id_1), int(user_id_2))))
+
+
 def random_tag() -> str:
     """
     Генерирует случайный тег для запроса (для runner'а).
@@ -67,6 +95,31 @@ def random_tag() -> str:
     :return: сгенерированный тег.
     """
     return "".join(random.choice(string.digits + string.ascii_lowercase) for _ in range(10))
+
+
+def backoff_delay(attempt: int, start: float, maximum: float) -> float:
+    """
+    Растущая пауза для повторной попытки: start * 2^attempt, не более maximum, со случайным разбросом ±20%
+    (чтобы разные клиенты и потоки не повторяли запросы одновременно).
+
+    :param attempt: номер повторной попытки, начиная с 0.
+    :param start: пауза перед первой повторной попыткой (в секундах).
+    :param maximum: максимальная пауза (в секундах), без учета разброса.
+
+    :return: пауза в секундах.
+    """
+    return min(start * 2 ** min(attempt, 32), maximum) * random.uniform(0.8, 1.2)
+
+
+def retry_delay_after_adapter(attempt: int) -> float:
+    """
+    Пауза перед повторной попыткой запроса, который HTTP-адаптер уже повторял (паузы 5 и 10 сек.):
+    продолжает его ряд - примерно 20, 40, 80... сек. (не более 5 мин.).
+
+    :param attempt: номер повторной попытки, начиная с 0.
+    :return: пауза в секундах.
+    """
+    return backoff_delay(attempt + 2, 5, 300)
 
 
 def parse_wait_time(response: str) -> int:
