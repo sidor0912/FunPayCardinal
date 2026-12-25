@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 from requests_toolbelt import MultipartEncoder
 from bs4 import BeautifulSoup
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import requests
 import logging
 import random
@@ -26,7 +26,7 @@ import re
 
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from . import types
 from .common import exceptions, utils, enums
 
@@ -104,6 +104,8 @@ class Account:
     """В пределах скольких секунд распределяются запросы потоков, ожидавших окончания паузы после 429."""
     BUYERS_VIEWING_CACHE_SIZE = 500
     """Сколько последних результатов "Покупатель смотрит" хранить для передачи актуальных тегов."""
+    ORDERS_BATCH_SIZE = 100
+    """Сколько заказов можно запросить за один раз через /api/orders/get (спецификация v0.4)."""
     RUNNER_MAX_OBJECTS = 10
     """Сколько объектов FunPay обрабатывает за один запрос к runner/ (остальные игнорирует)."""
 
@@ -127,6 +129,8 @@ class Account:
         """ID аккаунта."""
         self.username: str | None = None
         """Никнейм аккаунта."""
+        self.created_at: datetime | None = None
+        """Время регистрации аккаунта (МСК, без tzinfo; по данным последнего вызова :meth:`FunPayAPI.account.Account.get`)."""
         self.banned: bool = False
         """Заблокирован ли аккаунт (по данным последнего вызова :meth:`FunPayAPI.account.Account.get`)."""
         self.ban: dict | None = None
@@ -375,6 +379,9 @@ class Account:
 
         self.id = data["user_id"]
         self.username = data["username"]
+        if data.get("created_at"):
+            created_at = datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
+            self.created_at = created_at.astimezone(timezone(timedelta(hours=3))).replace(tzinfo=None)  # МСК
         if data.get("locale") in ("ru", "en", "uk"):
             self.__locale = data["locale"]
         self.currency = parse_currency(data["currency"]) if data.get("currency") else types.Currency.UNKNOWN
@@ -516,7 +523,8 @@ class Account:
                last_order_event_tag: str | None = None,
                last_msg_event_tag: str | None = None,
                buyer_viewing_ids: list[int | str] | None = None,
-               request: None | dict = None, include_runner_context: bool = False) -> dict:
+               request: None | dict = None, include_runner_context: bool = False,
+               events_tag: str | None = None) -> dict:
 
         objects = []
         if chats_data:
@@ -548,6 +556,8 @@ class Account:
                 "tag": last_order_event_tag,
                 "data": False
             })
+        if events_tag is not None:
+            objects.append({"type": "events", "id": self.id, "tag": events_tag})  # без data
         if buyer_viewing_ids:
             # передаем тег из прошлого ответа, если он есть
             objects.extend([{"type": "c-p-u", "id": str(i), "data": False,
@@ -562,7 +572,8 @@ class Account:
                last_order_event_tag: str | None = None,
                last_msg_event_tag: str | None = None,
                buyer_viewing_ids: list[int | str] | None = None,
-               request: None | dict = None, include_runner_context: bool = False) -> requests.Response:
+               request: None | dict = None, include_runner_context: bool = False,
+               events_tag: str | None = None) -> requests.Response:
         """
         Формирует и добавляет запрос в очередь Runner, дожидается ответа.
         ВНИМАНИЕ! В ответе могут присутствовать данные, полученные для других запросов Runner-a
@@ -582,6 +593,9 @@ class Account:
         :param request: дополнительный объект запроса (отправка сообщений).
         :type request: dict | None
 
+        :param events_tag: тег ленты событий аккаунта, если нужно узнавать о новых событиях.
+        :type events_tag: str | None
+
         :raises: :class:`ValueError`, если объектов в запросе больше :attr:`RUNNER_MAX_OBJECTS`.
 
         :return: результат выполнения запроса через `runner.get_result`.
@@ -589,7 +603,8 @@ class Account:
         """
 
         payload_data = self.get_payload_data(chats_data, last_order_event_tag, last_msg_event_tag,
-                                             buyer_viewing_ids, request, include_runner_context = include_runner_context)
+                                             buyer_viewing_ids, request, include_runner_context = include_runner_context,
+                                             events_tag=events_tag)
         if len(payload_data["objects"]) > self.RUNNER_MAX_OBJECTS:
             # лишние объекты FunPay молча проигнорировал бы - вместо пустых данных сразу сообщаем об ошибке
             raise ValueError(f"Слишком много объектов в запросе к runner/: {len(payload_data['objects'])} "
@@ -1392,56 +1407,6 @@ class Account:
         if response.json().get("error"):
             raise exceptions.RefundError(response, response.json().get("msg"), order_id)
 
-    def withdraw(self, currency: enums.Currency, wallet: enums.Wallet, amount: int | float, address: str) -> float:
-        """
-        Отправляет запрос на вывод средств.
-
-        :param currency: валюта.
-        :type currency: :class:`FunPayAPI.common.enums.Currency`
-
-        :param wallet: тип кошелька.
-        :type wallet: :class:`FunPayAPI.common.enums.Wallet`
-
-        :param amount: кол-во средств.
-        :type amount: :obj:`int` or :obj:`float`
-
-        :param address: адрес кошелька.
-        :type address: :obj:`str`
-
-        :return: кол-во выведенных средств с учетом комиссии FunPay.
-        :rtype: :obj:`float`
-        """
-        if not self.is_initiated:
-            raise exceptions.AccountNotInitiatedError()
-
-        wallets = {
-            enums.Wallet.QIWI: "qiwi",
-            enums.Wallet.YOUMONEY: "fps",
-            enums.Wallet.BINANCE: "binance",
-            enums.Wallet.TRC: "usdt_trc",
-            enums.Wallet.CARD_RUB: "card_rub",
-            enums.Wallet.CARD_USD: "card_usd",
-            enums.Wallet.CARD_EUR: "card_eur",
-            enums.Wallet.WEBMONEY: "wmz"
-        }
-        headers = {
-            "accept": "*/*",
-            "x-requested-with": "XMLHttpRequest"
-        }
-        payload = {
-            "csrf_token": self.csrf_token,
-            "currency_id": currency.code,
-            "ext_currency_id": wallets[wallet],
-            "wallet": address,
-            "amount_int": str(amount)
-        }
-        response = self.method("post", "withdraw/withdraw", headers, payload, raise_not_200=True)
-        json_response = response.json()
-        if json_response.get("error"):
-            error_message = json_response.get("msg")
-            raise exceptions.WithdrawError(response, error_message)
-        return float(json_response.get("amount_ext"))
-
     def get_raise_modal(self, category_id: int) -> dict:
         """
         Отправляет запрос на получение modal-формы для поднятия лотов категории (игры).
@@ -1675,8 +1640,8 @@ class Account:
                            include_review: bool = True,
                            locale: Literal["ru", "en", "uk"] | None = None) -> dict[str, FunPayAPI.types.Order]:
 
-        if not 1 <= len(order_ids) <= 10:
-            raise ValueError("order_ids must contain 1–10 items")
+        if not 1 <= len(order_ids) <= self.ORDERS_BATCH_SIZE:
+            raise ValueError(f"order_ids must contain 1–{self.ORDERS_BATCH_SIZE} items")
 
         include = []
         if include_details:
@@ -1701,8 +1666,43 @@ class Account:
         r = self.method("post", "https://funpay.com/api/orders/get", headers=headers,
                     payload=json.dumps(payload), raise_not_200=True)
         data = self.__get_api_data(r)
-        return {order_id: self.__parse_order(order_data, locale) for order_id, order_data in data.items()}
+        orders = {}
+        for order_id, order_data in data.items():
+            try:
+                orders[order_id] = self.__parse_order(order_data, locale)
+            except Exception:
+                # один неразобранный заказ не должен лишать остальных (и останавливать ленту событий)
+                logger.error(f"Не удалось разобрать заказ {order_id}.")  # locale
+                logger.debug("TRACEBACK", exc_info=True)
+        return orders
 
+
+    def get_events(self, after: str | None = None) -> types.EventsPage:
+        """
+        Получает страницу ленты событий аккаунта через `GET /api/events/get`.
+
+        Не нужно вызывать по таймеру: о новых событиях сообщает объект `events` в ответе runner/
+        (см. :meth:`FunPayAPI.updater.runner.Runner.enable_events_feed`).
+
+        :param after: сохраненный курсор (`next_cursor` прошлой страницы). None - только если курсора еще нет:
+            в этом случае страница пустая, а `next_cursor` указывает на текущий конец ленты.
+        :type after: :obj:`str` or :obj:`None`, опционально
+
+        :return: страница ленты событий.
+        :rtype: :class:`FunPayAPI.types.EventsPage`
+        """
+        url = "api/events/get"
+        if after is not None:
+            url += f"?after={quote(after, safe='')}"
+        response = self.method("get", url, {"accept": "application/json"}, {}, raise_not_200=True)
+        data = self.__get_api_data(response)
+        events = []
+        for i in data["events"]:
+            order = i.get("order") or {}
+            created_at = datetime.fromisoformat(i["created_at"].replace("Z", "+00:00"))
+            events.append(types.FeedEvent(i["cursor"], i["type"], created_at,
+                                          order.get("order_uid"), order.get("role")))
+        return types.EventsPage(events, data["next_cursor"], data["has_more"], data["cursor_expired"])
 
     def get_order(self, order_id: str, include_details: bool = True,
                   include_users: bool = True,
@@ -2673,7 +2673,7 @@ class Account:
                   "closed": enums.OrderStatuses.CLOSED,
                   "refunded": enums.OrderStatuses.REFUNDED,
                   "partially_refunded": enums.OrderStatuses.PARTIALLY_REFUNDED
-                  }[status_str]
+                  }.get(status_str, enums.OrderStatuses.UNKNOWN)
 
         chat_id = order_data["chat"]["node_name"]
 
@@ -2708,9 +2708,19 @@ class Account:
         fields = {key: types.LotField(key, value["value"], value["name"], value["field_type_id"])
                   for key, value in type_data.get("fields", {}).items()}
 
+        date = order_data.get("created_at")
+        if date:
+            # в списке продаж время указано по UTC+3
+            date = datetime.fromisoformat(date.replace("Z", "+00:00"))
+            date = date.astimezone(timezone(timedelta(hours=3))).replace(tzinfo=None)
+        section_name = (type_data.get("node") or type_data.get("chip") or {}).get("name")
+        subcategory_name = ", ".join(i for i in ((order_data.get("game") or {}).get("name"), section_name) if i)
+
+        offer_id = type_data.get("offer_id")
         return types.Order(id_, status, subcategory, server, side,
                            fields, amount, price, currency, player, buyer_id, buyer_username,
-                           seller_id, seller_username, chat_id, review, secrets, locale)
+                           seller_id, seller_username, chat_id, review, secrets, locale,
+                           date, subcategory_name, order_data.get("description") or "", offer_id)
 
     @staticmethod
     def chat_id_private(chat_id: int | str):

@@ -592,6 +592,21 @@ def deliver_product_handler(c: Cardinal, e: NewOrderEvent, *args) -> None:
     """
     if not c.MAIN_CFG["FunPay"].getboolean("autoDelivery"):
         return
+    # сверка может найти заказ, по которому уже вернули деньги
+    if e.order.status in (types.OrderStatuses.REFUNDED, types.OrderStatuses.PARTIALLY_REFUNDED):
+        logger.info(f"Деньги по заказу $YELLOW{e.order.id}$RESET возвращены, товар не выдаю.")  # locale
+        return
+    # в списке продаж заказ с частичным возвратом выглядит закрытым - уточняем статус
+    if e.order.status == types.OrderStatuses.CLOSED:
+        try:
+            status = c.account.get_orders_by_ids(e.order.id)[e.order.id].status
+        except Exception:
+            logger.error(f"Не удалось проверить статус заказа $YELLOW{e.order.id}$RESET, товар не выдаю.")  # locale
+            logger.debug("TRACEBACK", exc_info=True)
+            return
+        if status not in (types.OrderStatuses.PAID, types.OrderStatuses.CLOSED):
+            logger.info(f"Заказ $YELLOW{e.order.id}$RESET не оплачен или деньги возвращены, товар не выдаю.")  # locale
+            return
     if e.order.buyer_username in c.blacklist and c.bl_delivery_enabled:
         logger.info(f"Пользователь {e.order.buyer_username} находится в ЧС и включена блокировка автовыдачи. "
                     f"$YELLOW(ID: {e.order.id})$RESET")  # locale
