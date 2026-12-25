@@ -208,6 +208,21 @@ class Cardinal(object):
         self.orders_list_changed_handlers = []
         self.new_order_handlers = []
         self.order_status_changed_handlers = []
+        self.order_feed_handlers = []
+        self.feed_sync_handlers = []
+        # события ленты по продажам, по типам
+        self.order_paid_handlers = []
+        self.order_closed_handlers = []
+        self.order_refunded_handlers = []
+        self.order_partially_refunded_handlers = []
+        self.order_reopened_handlers = []
+        self.sale_feed_handlers = {
+            "order.paid": self.order_paid_handlers,
+            "order.closed": self.order_closed_handlers,
+            "order.refunded": self.order_refunded_handlers,
+            "order.partially_refunded": self.order_partially_refunded_handlers,
+            "order.reopened": self.order_reopened_handlers,
+        }
 
         self.pre_delivery_handlers = []
         self.post_delivery_handlers = []
@@ -230,6 +245,13 @@ class Cardinal(object):
             "BIND_TO_NEW_ORDER": self.new_order_handlers,
             "BIND_TO_ORDERS_LIST_CHANGED": self.orders_list_changed_handlers,
             "BIND_TO_ORDER_STATUS_CHANGED": self.order_status_changed_handlers,
+            "BIND_TO_ORDER_FEED": self.order_feed_handlers,
+            "BIND_TO_FEED_SYNC": self.feed_sync_handlers,
+            "BIND_TO_ORDER_PAID": self.order_paid_handlers,
+            "BIND_TO_ORDER_CLOSED": self.order_closed_handlers,
+            "BIND_TO_ORDER_REFUNDED": self.order_refunded_handlers,
+            "BIND_TO_ORDER_PARTIALLY_REFUNDED": self.order_partially_refunded_handlers,
+            "BIND_TO_ORDER_REOPENED": self.order_reopened_handlers,
             "BIND_TO_PRE_DELIVERY": self.pre_delivery_handlers,
             "BIND_TO_POST_DELIVERY": self.post_delivery_handlers,
             "BIND_TO_PRE_LOTS_RAISE": self.pre_lots_raise_handlers,
@@ -768,6 +790,15 @@ class Cardinal(object):
         logger.error(_("crd_session_no_more_attempts_err"))
         return False
 
+    def __need_feed_order(self, event: FunPayAPI.types.FeedEvent) -> bool:
+        """
+        Запрашивать ли заказ для события ленты: только если на этот тип события по продажам подписан
+        включенный плагин.
+        """
+        return event.role == "seller" and any(
+            (uuid := getattr(func, "plugin_uuid")) is None or (uuid in self.plugins and self.plugins[uuid].enabled)
+            for func in self.sale_feed_handlers.get(event.type, []))
+
     # Бесконечные циклы
     def process_events(self):
         """
@@ -784,12 +815,17 @@ class Cardinal(object):
             FunPayAPI.events.EventTypes.ORDERS_LIST_CHANGED: self.orders_list_changed_handlers,
             FunPayAPI.events.EventTypes.NEW_ORDER: self.new_order_handlers,
             FunPayAPI.events.EventTypes.ORDER_STATUS_CHANGED: self.order_status_changed_handlers,
+            FunPayAPI.events.EventTypes.ORDER_FEED: self.order_feed_handlers,
+            FunPayAPI.events.EventTypes.FEED_SYNC: self.feed_sync_handlers,
         }
 
         for event in self.runner.listen(requests_delay=int(self.MAIN_CFG["Other"]["requestsDelay"])):
             if instance_id != self.run_id:
                 break
             self.run_handlers(events_handlers[event.type], (self, event))
+            if (event.type == FunPayAPI.events.EventTypes.ORDER_FEED and event.feed_event.role == "seller"
+                    and not event.is_repeat):
+                self.run_handlers(self.sale_feed_handlers.get(event.feed_event.type, []), (self, event))
 
     def lots_raise_loop(self):
         """
@@ -892,6 +928,9 @@ class Cardinal(object):
         self.runner = FunPayAPI.Runner(self.account, self.old_mode_enabled)
         # data: false у списка чатов / счетчиков - проверяем аккаунт тем же циклом, что и при ошибках авторизации
         self.runner.on_session_unavailable = lambda: self.__on_auth_error(None)
+        # о заказах узнаем из ленты событий (orders_counters не опрашивается)
+        self.runner.enable_events_feed()
+        self.runner.need_order = self.__need_feed_order
         self.__update_profile()
         self.run_handlers(self.post_init_handlers, (self,))
         return self

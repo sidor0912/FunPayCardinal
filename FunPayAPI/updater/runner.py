@@ -19,6 +19,8 @@ from bs4 import BeautifulSoup
 from ..common import exceptions, utils
 from ..common.utils import strip_invisible_suffix
 from .events import *
+from .feed import EventsFeed
+from .ledger import OrderLedger
 
 logger = logging.getLogger("FunPayAPI.runner")
 
@@ -44,8 +46,10 @@ class Runner:
         Если `True`, :meth:`FunPayAPI.updater.runner.Runner.listen` не будет возвращать события
         :class:`FunPayAPI.updater.events.InitialOrderEvent`, :class:`FunPayAPI.updater.events.NewOrderEvent`,
         :class:`FunPayAPI.updater.events.OrderStatusChangedEvent`.\n
-        Из событий, связанных с заказами, будет возвращаться только
-        :class:`FunPayAPI.updater.events.OrdersListChangedEvent`.
+        Лента событий (:class:`FunPayAPI.updater.events.OrderFeedEvent`) при этом читается.
+        О заказах Runner узнает только из ленты событий (см. :meth:`enable_events_feed`): без нее события заказов
+        не возвращаются. :class:`FunPayAPI.updater.events.OrdersListChangedEvent` больше не возвращается:
+        объект `orders_counters` не запрашивается.
     :type disabled_order_requests: :obj:`bool`, опционально
     """
 
@@ -59,7 +63,8 @@ class Runner:
     """Пауза (в секундах) после :attr:`ERRORS_BEFORE_BACKOFF` ошибок подряд, далее удваивается."""
     ERROR_BACKOFF_MAX = 300
     """Максимальная пауза (в секундах) при ошибках подряд."""
-    ACTIVITY_EVENTS = (NewMessageEvent, LastChatMessageChangedEvent, NewOrderEvent, OrderStatusChangedEvent)
+    ACTIVITY_EVENTS = (NewMessageEvent, LastChatMessageChangedEvent, NewOrderEvent, OrderStatusChangedEvent,
+                       OrderFeedEvent)
     """События, которые считаются активностью и сбрасывают таймер простоя (см. :attr:`IDLE_TIMEOUT`)."""
 
     def __init__(self, account: Account, disable_message_requests: bool = False,
@@ -78,9 +83,16 @@ class Runner:
         self.__first_request = True
         # пока сохраненного тега нет - "" (заглушки FunPay запрещает)
         self.__last_msg_event_tag = ""
-        self.__last_order_event_tag = ""
         self.__is_running = False
 
+        self.events_feed: EventsFeed | None = None
+        """Лента событий аккаунта (None - не используется, см. :meth:`enable_events_feed`)."""
+        self.ledger: OrderLedger | None = None
+        """Обработанные заказы (используется вместе с лентой событий)."""
+        self.need_order: Callable[[types.FeedEvent], bool] = lambda event: event.role == "seller"
+        """Нужно ли запрашивать заказ через /api/orders/get для события ленты (для :attr:`OrderFeedEvent.order`)."""
+        self.__last_snapshot = 0.0
+        """Время последней попытки получить список продаж."""
 
         self.saved_orders: dict[str, types.OrderShortcut] | None = None
         """Сохраненные состояния заказов ({ID заказа: экземпляр types.OrderShortcut})."""
@@ -134,7 +146,6 @@ class Runner:
         self.account: Account = account
         """Экземпляр аккаунта, к которому привязан Runner."""
 
-        self.__orders_counters: dict | None = None
         self.__chat_bookmarks: list[dict] = []
         self.__chat_nodes: dict[str, tuple[dict, int]] = {}
         """Полученные, но еще не разобранные объекты chat_node ({буквенный ID чата: (объект, ID посл. сообщения)})."""
@@ -143,6 +154,26 @@ class Runner:
         """Установлен - Runner работает, сброшен - Runner приостановлен (см. :meth:`pause` / :meth:`resume`)."""
         self.__resume_event.set()
         self.account.runner = self
+
+    def enable_events_feed(self, cursor_path: str = "storage/cache/events_cursors.json",
+                           ledger_path: str = "storage/cache/processed_orders.json"):
+        """
+        Включает ленту событий аккаунта: :meth:`listen` узнает о новых и изменившихся заказах из нее и получает их
+        по ID через /api/orders/get. Список продаж запрашивается только при запуске и когда лента не может отдать
+        пропущенное (первый запуск / устаревший курсор).
+        Дополнительно возвращаются :class:`FunPayAPI.updater.events.OrderFeedEvent` и
+        :class:`FunPayAPI.updater.events.FeedSyncEvent`.
+
+        :param cursor_path: путь к файлу для хранения курсоров.
+        :type cursor_path: :obj:`str`, опционально
+
+        :param ledger_path: путь к файлу обработанных заказов.
+        :type ledger_path: :obj:`str`, опционально
+        """
+        if self.events_feed is None:
+            self.ledger = OrderLedger(ledger_path)
+            self.events_feed = EventsFeed(self.account, cursor_path, self.__process_feed_page,
+                                          self.__process_feed_sync)
 
     def chat_key(self, chat_id: int | str) -> int | str:
         """
@@ -271,7 +302,6 @@ class Runner:
 
         В зависимости от состояния объекта и настроек добавляет:
         - `chat_bookmarks` для отслеживания списка диалогов,
-        - `orders_counters` для отслеживания счетчиков заказов,
         - `chat_node` для запросов сообщений из чатов.
 
         :param request_data: исходный словарь данных запроса.
@@ -283,11 +313,6 @@ class Runner:
         return request_data
 
         if not self.__first_request:
-            if (len(request_data["objects"]) < self.runner_len and not self.__orders_counters
-                    and "orders_counters" not in [i["type"] for i in request_data["objects"]]):
-                request_data["objects"].extend(
-                    self.account.get_payload_data(last_order_event_tag=self.__last_order_event_tag)["objects"])
-
             if (len(request_data["objects"]) < self.runner_len
                     and time.time() - self.__chat_bookmarks_time > 1.5 ** len(self.__chat_bookmarks) - 1
                     and "chat_bookmarks" not in [i["type"] for i in request_data["objects"]]):
@@ -346,7 +371,7 @@ class Runner:
                     time.sleep(0.1)
                     continue
                 types_ = [i["type"] for i in request_data["objects"]]
-                if "orders_counters" in types_ and "chat_bookmarks" in types_:
+                if "chat_bookmarks" in types_:
                     is_listener_request = True
                 else:
                     is_listener_request = False
@@ -364,12 +389,10 @@ class Runner:
                 try:
                     result = result.json()
                     for obj in result["objects"]:
-                        if obj["type"] in ("orders_counters", "chat_bookmarks") and obj.get("data") is False:
+                        if obj["type"] == "chat_bookmarks" and obj.get("data") is False:
                             self.__mark_session_unavailable(obj)
                         elif obj["type"] == "chat_node" and obj.get("data") is False:
                             self.__mark_chat_unavailable(obj.get("id"))
-                        elif not is_listener_request and obj["type"] == "orders_counters":
-                            self.__orders_counters = obj
                         elif obj["type"] == "chat_bookmarks" and (data := obj.get("data")) and data.get("order"):
                             if not is_listener_request:
                                 self.__chat_bookmarks.append(obj)
@@ -422,11 +445,12 @@ class Runner:
         self.unavailable_chats.add(chat_id)
 
     def __mark_session_unavailable(self, obj: dict):
-        """chat_bookmarks / orders_counters вернулись с data: false - сбрасываем тег и приостанавливаем опрос."""
-        if obj.get("type") == "chat_bookmarks":
+        """chat_bookmarks / events вернулись с data: false - сбрасываем тег и приостанавливаем опрос."""
+        if obj.get("type") == "events":
+            if self.events_feed:
+                self.events_feed.reset()
+        elif obj.get("type") == "chat_bookmarks":
             self.__last_msg_event_tag = ""
-        else:
-            self.__last_order_event_tag = ""
         if not self.__session_unavailable:
             logger.error(f"FunPay сообщил, что {obj.get('type')} недоступен в текущей сессии. "
                          f"Проверяю аккаунт.")  # locale
@@ -440,13 +464,12 @@ class Runner:
         :rtype: :obj:`dict`
         """
         response = self.account.abuse_runner(last_msg_event_tag=self.__last_msg_event_tag,
-                                               last_order_event_tag=self.__last_order_event_tag)
+                                               events_tag=self.events_feed.tag if self.events_feed else None)
         json_response = response.json()
         return json_response
 
     def parse_updates(self, updates_objects: list[dict]) -> list[InitialChatEvent | ChatsListChangedEvent |
-                                                   LastChatMessageChangedEvent | NewMessageEvent | InitialOrderEvent |
-                                                   OrdersListChangedEvent | NewOrderEvent | OrderStatusChangedEvent]:
+                                                   LastChatMessageChangedEvent | NewMessageEvent]:
         """
         Парсит ответ FunPay и создает события.
 
@@ -457,24 +480,26 @@ class Runner:
         :rtype: :obj:`list` of :class:`FunPayAPI.updater.events.InitialChatEvent`,
             :class:`FunPayAPI.updater.events.ChatsListChangedEvent`,
             :class:`FunPayAPI.updater.events.LastChatMessageChangedEvent`,
-            :class:`FunPayAPI.updater.events.NewMessageEvent`, :class:`FunPayAPI.updater.events.InitialOrderEvent`,
-            :class:`FunPayAPI.updater.events.OrdersListChangedEvent`,
-            :class:`FunPayAPI.updater.events.NewOrderEvent`,
-            :class:`FunPayAPI.updater.events.OrderStatusChangedEvent`
+            :class:`FunPayAPI.updater.events.NewMessageEvent`
         """
         events = []
-        # сортируем в т.ч. для того, корректно реагировало на сообщения покупателей сразу после оплаты (плагины автовыдачи)
-        for obj in sorted(updates_objects, key=lambda x: x.get("type") == "orders_counters", reverse=True):
-            if obj.get("type") in ("chat_bookmarks", "orders_counters") and obj.get("data") is False:
+        for obj in updates_objects:
+            if obj.get("type") == "chat_bookmarks" and obj.get("data") is False:
                 self.__mark_session_unavailable(obj)
                 continue
             if obj.get("type") == "chat_bookmarks":
                 events.extend(self.parse_chat_updates(obj))
-            elif obj.get("type") == "orders_counters":
-                events.extend(self.parse_order_updates(obj))
         # если данные недоступны (data: false), первый полноценный ответ еще впереди
         if self.__first_request and not self.__session_unavailable:
             self.__first_request = False
+        # после __first_request: недоступность только ленты не должна влиять на обработку чатов и заказов
+        for obj in updates_objects:
+            if obj.get("type") != "events" or not self.events_feed:
+                continue
+            if obj.get("data") is False:
+                self.__mark_session_unavailable(obj)
+            else:
+                self.events_feed.on_runner_object(obj)
         return events
 
     def parse_chat_updates(self, obj) -> list[InitialChatEvent | ChatsListChangedEvent | LastChatMessageChangedEvent |
@@ -697,29 +722,14 @@ class Runner:
                 result[cid].append(event)
         return result
 
-    def parse_order_updates(self, obj) -> list[InitialOrderEvent | OrdersListChangedEvent | NewOrderEvent |
-                                               OrderStatusChangedEvent]:
+    def __check_sales(self, tag: str) -> list[InitialOrderEvent | NewOrderEvent | OrderStatusChangedEvent] | None:
         """
-        Парсит события, связанные с продажами.
+        Получает список продаж и сравнивает его с уже известным.
 
-        :param obj: словарь из результата выполнения :meth:`FunPayAPI.updater.runner.Runner.get_updates`, где
-            "type" == "orders_counters".
-        :type obj: :obj:`dict`
-
-        :return: список событий, связанных с продажами.
-        :rtype: :obj:`list` of :class:`FunPayAPI.updater.events.InitialOrderEvent`,
-            :class:`FunPayAPI.updater.events.OrdersListChangedEvent`,
-            :class:`FunPayAPI.updater.events.NewOrderEvent`,
-            :class:`FunPayAPI.updater.events.OrderStatusChangedEvent`
+        :return: список событий или None, если список получить не удалось.
         """
+        self.__last_snapshot = time.time()
         events = []
-        self.__last_order_event_tag = obj.get("tag")
-        if not self.__first_request:
-            events.append(OrdersListChangedEvent(self.__last_order_event_tag,
-                                                 obj["data"]["buyer"], obj["data"]["seller"]))
-        if not self.make_order_requests:
-            return events
-
         attempt = 0
         while True:
             try:
@@ -734,7 +744,7 @@ class Runner:
                 # повторяем только временные сбои; паузы короткие (~5, ~10 сек.): это поток событий
                 if attempt >= 2 or not exceptions.is_temporary_error(e):
                     logger.error("Не удалось обновить список продаж.")
-                    return events
+                    return None
                 time.sleep(utils.backoff_delay(attempt, 5, 300))
                 attempt += 1
 
@@ -742,20 +752,140 @@ class Runner:
             logger.error(f"Что-то пошло не так при получении списка заказов.")
             logger.debug(f"SAVED: {list(self.saved_orders.keys()) if self.saved_orders else self.saved_orders}")
             logger.debug(f"ORDERS_LIST ({len(orders_list)}): {[i.id for i in orders_list]}")
-            return events
+            return None
         now_orders = {}
+        changes = []
+        """[(краткий заказ из списка продаж, [классы событий])]"""
         for order in orders_list:
             now_orders[order.id] = order
             if self.saved_orders is None:
-                events.append(InitialOrderEvent(self.__last_order_event_tag, order))
-            elif order.id not in self.saved_orders:
-                events.append(NewOrderEvent(self.__last_order_event_tag, order))
-                if order.status == types.OrderStatuses.CLOSED:
-                    events.append(OrderStatusChangedEvent(self.__last_order_event_tag, order))
-            elif order.status != self.saved_orders[order.id].status:
-                events.append(OrderStatusChangedEvent(self.__last_order_event_tag, order))
+                changes.append((order, [InitialOrderEvent]))
+            elif (previous := self.__known_status(order.id)) is None:
+                if order.status == types.OrderStatuses.REFUNDED:
+                    # заказ возвращен, пока бот о нем не знал: ни нового заказа, ни оплаты не было. Запоминаем его
+                    continue
+                changes.append((order, [NewOrderEvent, OrderStatusChangedEvent] if order.status ==
+                                types.OrderStatuses.CLOSED else [NewOrderEvent]))
+            elif order.status != previous:
+                changes.append((order, [OrderStatusChangedEvent]))
+
+        # в событиях - полные заказы (types.Order), а не краткие из списка продаж
+        full_orders = {}
+        ids = [shortcut.id for shortcut, _ in changes]
+        size = self.account.ORDERS_BATCH_SIZE
+        try:
+            for i in range(0, len(ids), size):
+                full_orders.update(self.account.get_orders_by_ids(*ids[i:i + size]))
+        except Exception:
+            logger.error("Не удалось получить заказы из списка продаж.")  # locale
+            logger.debug("TRACEBACK", exc_info=True)
+            return None  # saved_orders не меняем: изменения будут обнаружены при следующей проверке
+        skipped = set()
+        for shortcut, event_classes in changes:
+            full_order = full_orders.get(shortcut.id)
+            if full_order is None:
+                if InitialOrderEvent in event_classes:
+                    # заказ был до запуска: считаем известным (иначе позже он объявился бы новым), событие пропускаем
+                    logger.error(f"Не удалось получить заказ {shortcut.id}.")  # locale
+                    continue
+                # заказ не запомнили: следующая проверка попробует снова, а не потеряет событие
+                logger.error(f"Не удалось получить заказ {shortcut.id}. Повторю при следующей проверке.")  # locale
+                skipped.add(shortcut.id)
+                continue
+            full_order = full_order.for_event()
+            events.extend(event_class(tag, full_order) for event_class in event_classes)
+        for order_id in skipped:
+            if self.saved_orders is not None and order_id in self.saved_orders:
+                now_orders[order_id] = self.saved_orders[order_id]  # прежнее состояние - изменение не потеряется
+            else:
+                del now_orders[order_id]
         self.saved_orders = now_orders
+        if self.ledger:
+            self.ledger.update({i.id: i.status for i in orders_list if i.id not in skipped})
         return events
+
+    def __known_status(self, order_id: str) -> types.OrderStatuses | None:
+        """Статус заказа, о котором Runner уже сообщал (None - заказ новый)."""
+        if self.ledger and (status := self.ledger.get(order_id)) is not None:
+            return status
+        order = (self.saved_orders or {}).get(order_id)
+        return order.status if order else None
+
+    def __process_feed_sync(self, cursor_expired: bool):
+        """Сверка при первом запуске ленты / устаревшем курсоре."""
+        tag = utils.random_tag()
+        if self.make_order_requests:
+            events = self.__check_sales(tag)
+            if events is None:
+                raise Exception("Не удалось сверить продажи.")  # locale
+            yield from events
+        yield FeedSyncEvent(tag, cursor_expired)
+
+    def __process_feed_page(self, feed_events: list[types.FeedEvent]):
+        """Превращает события страницы ленты в события Runner'а."""
+        # повтор - то же событие по продаже, что и предыдущее
+        last_events, repeats = {}, []
+        for i in feed_events:
+            is_repeat = False
+            if i.role == "seller":
+                is_repeat = i.type == (last_events.get(i.order_id) or self.ledger.get_event(i.order_id))
+                last_events[i.order_id] = i.type
+            repeats.append(is_repeat)
+
+        # сначала получаем все данные: при ошибке страница будет прочитана повторно целиком.
+        # Продажи нужны для NewOrderEvent / OrderStatusChangedEvent (в т.ч. повторы: прошлая обработка
+        # страницы могла прерваться), остальное - по желанию владельца Runner'а
+        ids = list(dict.fromkeys(i.order_id for i, is_repeat in zip(feed_events, repeats)
+                                 if (self.make_order_requests and i.role == "seller")
+                                 or (not is_repeat and self.need_order(i))))
+        orders = {}
+        size = self.account.ORDERS_BATCH_SIZE
+        for i in range(0, len(ids), size):
+            orders.update(self.account.get_orders_by_ids(*ids[i:i + size]))
+        for order_id in ids:
+            if order_id not in orders:
+                # не повторяем страницу: из-за одного заказа встала бы вся лента
+                logger.error(f"Не удалось получить заказ {order_id}: проверьте его вручную.")  # locale
+
+        tag = utils.random_tag()
+        for feed_event, is_repeat in zip(feed_events, repeats):
+            order = orders.get(feed_event.order_id)
+            if (feed_event.role == "seller" and order is not None and self.make_order_requests
+                    and order.status == types.OrderStatuses.REFUNDED and self.__known_status(order.id) is None):
+                # заказ возвращен, пока бот о нем не знал (выключен / лента задержалась): оплаты для бота не было,
+                # поэтому ни оплаты, ни нового заказа быть не должно. Запоминаем его, чтобы не считать новым
+                self.ledger.update({order.id: order.status})
+                if feed_event.type == "order.paid":
+                    continue
+            if (feed_event.type == "order.paid" and feed_event.role == "seller" and self.make_order_requests
+                    and self.__known_status(feed_event.order_id) is not None):
+                is_repeat = True  # оплата заказа, который уже был известен: это не оплата нового заказа
+            if feed_event.role == "seller":
+                self.ledger.set_event(feed_event.order_id, feed_event.type)  # запоминаем до реакции
+            yield OrderFeedEvent(tag, feed_event, order, is_repeat)
+            if feed_event.role != "seller" or order is None or not self.make_order_requests:
+                continue
+            previous = self.__known_status(order.id)
+            if previous == order.status:
+                continue
+            self.ledger.update({order.id: order.status})  # запоминаем до выдачи, чтобы не выдать дважды
+            is_new = (previous is None and feed_event.type == "order.paid"
+                      and order.status in (types.OrderStatuses.PAID, types.OrderStatuses.CLOSED))
+            event_order = order.for_event()
+            if is_new:
+                yield NewOrderEvent(tag, event_order)
+            if not is_new or order.status == types.OrderStatuses.CLOSED:
+                yield OrderStatusChangedEvent(tag, event_order)
+
+    def __listen_feed(self):
+        """Чтение ленты событий."""
+        if self.make_order_requests and self.saved_orders is None:
+            # пока нет списка продаж с запуска, ленту не читаем: иначе старые заказы сочтем новыми
+            if time.time() - self.__last_snapshot >= 60:
+                yield from self.__check_sales(utils.random_tag()) or []
+            if self.saved_orders is None:
+                return
+        yield from self.events_feed.read()
 
     def update_last_message(self, chat_id: int | str, message_id: int, message_text: str | None):
         """
@@ -787,8 +917,8 @@ class Runner:
     def listen(self, requests_delay: int | float = 6.0,
                ignore_exceptions: bool = True) -> Generator[InitialChatEvent | ChatsListChangedEvent |
                                                             LastChatMessageChangedEvent | NewMessageEvent |
-                                                            InitialOrderEvent | OrdersListChangedEvent | NewOrderEvent |
-                                                            OrderStatusChangedEvent]:
+                                                            InitialOrderEvent | NewOrderEvent |
+                                                            OrderStatusChangedEvent | OrderFeedEvent | FeedSyncEvent]:
         """
         Бесконечно отправляет запросы для получения новых событий.
 
@@ -803,14 +933,36 @@ class Runner:
             :class:`FunPayAPI.updater.events.ChatsListChangedEvent`,
             :class:`FunPayAPI.updater.events.LastChatMessageChangedEvent`,
             :class:`FunPayAPI.updater.events.NewMessageEvent`, :class:`FunPayAPI.updater.events.InitialOrderEvent`,
-            :class:`FunPayAPI.updater.events.OrdersListChangedEvent`,
             :class:`FunPayAPI.updater.events.NewOrderEvent`,
-            :class:`FunPayAPI.updater.events.OrderStatusChangedEvent`
+            :class:`FunPayAPI.updater.events.OrderStatusChangedEvent`,
+            :class:`FunPayAPI.updater.events.OrderFeedEvent`, :class:`FunPayAPI.updater.events.FeedSyncEvent`
         """
 
         consecutive_errors = 0
         last_event_time = time.time()
+        feed_read = False
+        chat_events = (ChatsListChangedEvent, LastChatMessageChangedEvent, NewMessageEvent)
+
+        def read_feed():
+            # отдельно от опроса runner/: следующие страницы и повторы не требуют нового объекта events
+            nonlocal feed_read, last_event_time
+            if (feed_read or not self.events_feed or self.is_paused or self.__session_unavailable
+                    or self.__first_request):
+                return
+            feed_read = True
+            try:
+                for feed_event in self.__listen_feed():
+                    if isinstance(feed_event, self.ACTIVITY_EVENTS):
+                        last_event_time = time.time()
+                    yield feed_event
+            except Exception as e:
+                if not ignore_exceptions:
+                    raise e
+                logger.error("Произошла ошибка при обработке ленты событий.")
+                logger.debug("TRACEBACK", exc_info=True)
+
         while True:
+            feed_read = False
             if not self.__resume_event.is_set():
                 self.__resume_event.wait()
                 # ошибки, вызванные приостановкой, и время простоя не учитываем
@@ -826,21 +978,7 @@ class Runner:
                         # бан / недействительный golden_key: get() возбудит исключение - ждем с нарастающей паузой
                         self.account.get()
                     self.__session_unavailable = False
-                if not (self.__orders_counters and self.__chat_bookmarks):
-                    updates_objects = self.get_updates()["objects"]
-                    is_request_made = True
-                else:
-                    updates_objects = [self.__orders_counters,]
-                    chat_bookmarks = self.__chat_bookmarks[::-1]
-                    chat_ids = set()
-                    for cb in chat_bookmarks:
-                        cb_ids = set(cb["data"]["order"])
-                        if chat_ids.issuperset(cb_ids):
-                            continue
-                        chat_ids.update(cb_ids)
-                        updates_objects.append(cb)
-                    is_request_made = False
-                self.__orders_counters = None
+                updates_objects = self.get_updates()["objects"]
                 self.__chat_bookmarks = []
                 events = self.parse_updates(updates_objects)
                 if self.__session_unavailable:
@@ -851,11 +989,17 @@ class Runner:
                 if any(isinstance(e, self.ACTIVITY_EVENTS) for e in events):
                     # таймер простоя сбрасывают только реальные изменения, а не служебные события
                     last_event_time = time.time()
-                if is_request_made and not events:
+                if not events:
                     # если сделали запрос и не получили эвентов, то сохраненные чаты нам больше не понадобятся
                     self.__chat_nodes.clear()
+                # заказы из ленты отдаем до сообщений чатов (см. сортировку в parse_updates)
                 for event in events:
-                    yield event
+                    if not isinstance(event, chat_events):
+                        yield event
+                yield from read_feed()
+                for event in events:
+                    if isinstance(event, chat_events):
+                        yield event
             except Exception as e:
                 if not ignore_exceptions:
                     raise e
@@ -867,6 +1011,9 @@ class Runner:
                     logger.error("Произошла ошибка при получении событий. "
                                  "(ничего страшного, если это сообщение появляется нечасто).")
                     logger.debug("TRACEBACK", exc_info=True)
+
+            # если опрос runner/ не удался, ленту все равно читаем
+            yield from read_feed()
 
             delay = requests_delay
             if time.time() - last_event_time > self.IDLE_TIMEOUT:

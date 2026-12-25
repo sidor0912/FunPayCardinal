@@ -134,17 +134,21 @@ class InitialOrderEvent(BaseEvent):
     :type runner_tag: :obj:`str`
 
     :param order_obj: объект обнаруженного заказа.
-    :type order_obj: :class:`FunPayAPI.types.OrderShortcut`
+    :type order_obj: :class:`FunPayAPI.types.Order`
     """
-    def __init__(self, runner_tag: str, order_obj: types.OrderShortcut):
+    def __init__(self, runner_tag: str, order_obj: types.Order):
         super(InitialOrderEvent, self).__init__(runner_tag, EventTypes.INITIAL_ORDER)
-        self.order: types.OrderShortcut = order_obj
+        self.order: types.Order = order_obj
         """Объект обнаруженного заказа."""
 
 
 class OrdersListChangedEvent(BaseEvent):
     """
     Класс события: список заказов и/или статус одного/нескольких заказов изменился.
+
+    Устарело: Runner больше не запрашивает `orders_counters` и это событие не возвращает. Класс оставлен, чтобы
+    не ломались импорты и подписки (`BIND_TO_ORDERS_LIST_CHANGED`) плагинов. О заказах сообщают
+    :class:`NewOrderEvent`, :class:`OrderStatusChangedEvent` и :class:`OrderFeedEvent`.
 
     :param runner_tag: тег Runner'а.
     :type runner_tag: :obj:`str`
@@ -171,11 +175,11 @@ class NewOrderEvent(BaseEvent):
     :type runner_tag: :obj:`str`
 
     :param order_obj: объект нового заказа.
-    :type order_obj: :class:`FunPayAPI.types.OrderShortcut`
+    :type order_obj: :class:`FunPayAPI.types.Order`
     """
-    def __init__(self, runner_tag: str, order_obj: types.OrderShortcut):
+    def __init__(self, runner_tag: str, order_obj: types.Order):
         super(NewOrderEvent, self).__init__(runner_tag, EventTypes.NEW_ORDER)
-        self.order: types.OrderShortcut = order_obj
+        self.order: types.Order = order_obj
         """Объект нового заказа."""
 
 
@@ -187,9 +191,60 @@ class OrderStatusChangedEvent(BaseEvent):
     :type runner_tag: :obj:`str`
 
     :param order_obj: объект измененного заказа.
-    :type order_obj: :class:`FunPayAPI.types.OrderShortcut`
+    :type order_obj: :class:`FunPayAPI.types.Order`
     """
-    def __init__(self, runner_tag: str, order_obj: types.OrderShortcut):
+    def __init__(self, runner_tag: str, order_obj: types.Order):
         super(OrderStatusChangedEvent, self).__init__(runner_tag, EventTypes.ORDER_STATUS_CHANGED)
-        self.order: types.OrderShortcut = order_obj
+        self.order: types.Order = order_obj
         """Объект измененного заказа."""
+
+
+class OrderFeedEvent(BaseEvent):
+    """
+    Класс события: событие заказа из ленты событий аккаунта (продажи и покупки).
+
+    Приходит и по продажам, и по покупкам, может повторяться. Для реакции на продажи лучше использовать
+    :class:`NewOrderEvent` и :class:`OrderStatusChangedEvent`: Runner не повторяет их для одного статуса заказа.
+
+    :param runner_tag: тег объекта `events` Runner'а.
+    :type runner_tag: :obj:`str`
+
+    :param feed_event: событие из ленты.
+    :type feed_event: :class:`FunPayAPI.types.FeedEvent`
+
+    :param order: заказ на момент чтения ленты (None, если он не запрашивался
+        (см. :attr:`FunPayAPI.updater.runner.Runner.need_order`) или FunPay его не вернул).
+    :type order: :class:`FunPayAPI.types.Order` or :obj:`None`
+
+    :param is_repeat: то же самое событие по этой продаже уже было, либо это `order.paid` по заказу, который бот
+        уже знал (оплата считается только у заказа, которого раньше не было). Обработчики по типам событий
+        (`BIND_TO_ORDER_PAID` и т.д.) для повторов не вызываются.
+    :type is_repeat: :obj:`bool`
+    """
+    def __init__(self, runner_tag: str, feed_event: types.FeedEvent, order: types.Order | None,
+                 is_repeat: bool = False):
+        super(OrderFeedEvent, self).__init__(runner_tag, EventTypes.ORDER_FEED)
+        self.feed_event: types.FeedEvent = feed_event
+        """Событие из ленты."""
+        self.order: types.Order | None = order
+        """Заказ на момент чтения ленты."""
+        self.is_repeat: bool = is_repeat
+        """Повтор события по продаже (для покупок всегда False)."""
+
+
+class FeedSyncEvent(BaseEvent):
+    """
+    Класс события: первый запуск ленты или сохраненный курсор устарел. Нужно сверить текущие заказы,
+    если пропущенные изменения важны. Обработчик должен закончить сверку до возврата: после этого
+    сохраняется новый курсор.
+
+    :param runner_tag: тег объекта `events` Runner'а.
+    :type runner_tag: :obj:`str`
+
+    :param cursor_expired: устарел ли сохраненный курсор (False - первый запуск).
+    :type cursor_expired: :obj:`bool`
+    """
+    def __init__(self, runner_tag: str, cursor_expired: bool):
+        super(FeedSyncEvent, self).__init__(runner_tag, EventTypes.FEED_SYNC)
+        self.cursor_expired: bool = cursor_expired
+        """Устарел ли сохраненный курсор."""
