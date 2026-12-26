@@ -1819,8 +1819,8 @@ class Account:
                 self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
             header = parser.select_one("h1.page-header.page-header-no-hr")
-            header_text = next(header.stripped_strings, "").lower() if header else ""
-            if header_text not in ("мої продажі", "мои продажи", "my sales"):
+            header_text = " ".join(header.stripped_strings).lower() if header else ""
+            if not header_text.startswith(("мої продажі", "мои продажи", "my sales")):
                 self.__raise_auth_error(exceptions.UnauthorizedError(response))
 
         next_order_id = parser.find("input", {"type": "hidden", "name": "continue"})
